@@ -3,6 +3,15 @@
 Model bahasa transformer berbahasa Indonesia yang dibangun **dari nol** di C++/CUDA, tanpa framework ML:
 autograd sendiri, kernel GPU sendiri, tokenizer BPE sendiri, sampai pretraining, SFT, dan DPO.
 
+## Kenapa proyek ini ada
+
+AliceBrain dirancang sebagai **kepala bahasa** dalam sebuah sistem AI modular. Alih-alih satu model besar yang
+harus menguasai segalanya, tugasnya dibagi: AliceBrain hanya memegang **satu fungsi, yaitu berbahasa**
+(memahami pesan dan menyusun balasan yang wajar), tanpa dibebani pengetahuan dunia sama sekali.
+
+Pengetahuan dan keahlian khusus nantinya dipegang oleh **model-model spesialis di bawahnya**, dengan AliceBrain
+sebagai inti bahasa yang menjadi dasar bagi mereka. Karena hanya memegang satu fungsi, model ini bisa tetap kecil.
+
 Tujuan tahap sekarang: **bisa bercakap-cakap dengan wajar di domain obrolan sehari-hari.**
 
 ## Spesifikasi
