@@ -47,6 +47,15 @@ Ukuran model yang sudah dilatih (semua 2 lapis, 4 head, d_ff = 4 × d_model, voc
 - **Batas yang diketahui:** pemilih dalam kolam mentok di AUC ~0,6. Hambatan utamanya ada pada
   pemahaman model, bukan pada cara memilih balasan.
 
+## Jalur pengembangan
+
+1. **Bahasa** — kepala bahasa yang bisa bercakap dengan wajar di obrolan sehari-hari. *(sedang berjalan)*
+2. **Model spesialis** — model kecil yang hanya *mengerjakan* tugasnya (pemrograman, matematika, game, dll.) tanpa
+   kemampuan berbahasa. Hasil dan langkahnya dikirim dalam format terstruktur, lalu AliceBrain yang menjelaskannya
+   ke pengguna.
+3. **Penglihatan** — memahami gambar dan layar. *(tujuan jangka panjang)*
+4. **Kendali** — menjalankan aksi di komputer, misalnya menggerakkan kursor. *(tujuan jangka panjang)*
+
 ## Build
 
 Butuh CUDA Toolkit + MSVC (host compiler `nvcc` di Windows). Jalankan dari root repo:
