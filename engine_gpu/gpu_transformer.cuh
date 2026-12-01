@@ -1,0 +1,899 @@
+// Tahap 2 (Eksperimen GPU Full-Residency): orkestrasi forward+backward+adagrad
+// SATU TransformerBlock + model penuh, GPU-resident -- versi tangan dari
+// forward_transformer()/multi_head_attention() di engine/model.hpp, pakai
+// kernel gpu_kernels.cuh. BUKAN autodiff generik (gak ada graph/backward_lokal
+// closure kayak tensor.hpp) -- urutan forward/backward DITURUNKAN MANUAL dan
+// TETAP (arsitektur block-nya fix), persis gaya gpu_matmul_shim.cu tapi
+// diperluas ke SEMUA operasi, bukan cuma W_out.
+//
+// Weight TINGGAL DI DEVICE sepanjang training (dialokasi sekali, diupdate
+// in-place via adagrad kernel) -- TIDAK ADA transfer host<->device di tengah
+// satu chunk. Host cuma upload token/target id (int, kecil) di awal, download
+// loss (scalar) di akhir.
+#pragma once
+#include "gpu_kernels.cuh"
+#include "../engine/model.hpp"
+#include <vector>
+#include <cmath>
+#include <iostream>
+#include <cstdlib>
+
+// ============================================================================
+// GpuParam -- parameter TERLATIH (val + grad + akumulasi adagrad, semua persisten).
+// Buf -- buffer cache internal (val + grad, TANPA adagrad, bukan parameter).
+// ============================================================================
+// val_master (double) -- SUMBER KEBENARAN, diupdate AdaGrad, gak pernah
+// kena rounding float berulang tiap langkah. val (float) -- SALINAN KERJA,
+// di-refresh dari val_master tiap langkah, dipakai forward/backward (compute
+// tetap cepat). Pola "mixed precision master weights" standar (NVIDIA,
+// arXiv:1710.03740) -- awalnya cuma diterapkan ke W_out (GpuParamD), sekarang
+// diperluas ke SEMUA parameter setelah kebukti lewat instrumentasi
+// (test_adagrad_drift.cu) parameter TANPA master copy ikut menyimpang besar.
+// akum = "v" (second moment) kalau dipakai Adam. m = momentum (first moment,
+// cuma dipakai Adam, diabaikan AdaGrad) -- dialokasi selalu (murah), biar
+// param_adagrad_step & param_adam_step bisa dipanggil ke GpuParam yang sama.
+struct GpuParam { double* val_master = nullptr; float* val = nullptr; float* grad = nullptr; double* akum = nullptr; double* m = nullptr; int size = 0; };
+inline GpuParam alloc_param(int size) {
+    GpuParam p; p.size = size;
+    CUDA_CHECK(cudaMalloc(&p.val_master, sizeof(double) * size));
+    CUDA_CHECK(cudaMalloc(&p.val, sizeof(float) * size));
+    CUDA_CHECK(cudaMalloc(&p.grad, sizeof(float) * size));
+    CUDA_CHECK(cudaMalloc(&p.akum, sizeof(double) * size));
+    CUDA_CHECK(cudaMemset(p.akum, 0, sizeof(double) * size));
+    CUDA_CHECK(cudaMalloc(&p.m, sizeof(double) * size));
+    CUDA_CHECK(cudaMemset(p.m, 0, sizeof(double) * size));
+    return p;
+}
+__global__ void gk_refresh_compute_copy(const double* val_master, float* val, int total) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < total) val[idx] = static_cast<float>(val_master[idx]);
+}
+inline void param_upload(GpuParam& p, const std::vector<double>& v) {
+    CUDA_CHECK(cudaMemcpy(p.val_master, v.data(), sizeof(double) * v.size(), cudaMemcpyHostToDevice));
+    gk_refresh_compute_copy<<<gk_grid1d(p.size, 256), 256>>>(p.val_master, p.val, p.size);
+}
+inline void param_zero_grad(GpuParam& p) { CUDA_CHECK(cudaMemset(p.grad, 0, sizeof(float) * p.size)); }
+inline void param_adagrad_step(GpuParam& p, float lr) {
+    gpu_adagrad_step_master(p.val_master, p.val, p.akum, p.grad, static_cast<double>(lr), p.size);
+}
+inline void param_adam_step(GpuParam& p, double lr, int langkah_t, double weight_decay = 0.0) {
+    gpu_adam_step_master(p.val_master, p.val, p.m, p.akum, p.grad, lr, langkah_t, p.size, weight_decay);
+}
+
+// GpuParamD -- versi DOUBLE dari GpuParam, khusus W_out (satu-satunya
+// parameter yang kebukti butuh presisi ganda lewat diagnostik).
+// SEMUA double, termasuk nilainya. Sempat dicoba diberi salinan compute float
+// (pola mixed-precision master weights yang dipakai GpuParam) -- DIUJI & DITOLAK
+// 21 Agu 2026: 1,33x lebih cepat di kernel proyeksi kosakata, tapi run produksi
+// penuh memburuk 2,2% (306,7 vs 300,1), memburuk di 9 dari 9 epoch Ronde 2 dengan
+// defisit MEMBESAR. Detail di RENCANA_PERBAIKAN.md.
+struct GpuParamD { double* val = nullptr; double* grad = nullptr; double* akum = nullptr; double* m = nullptr; int size = 0; };
+inline GpuParamD alloc_param_d(int size) {
+    GpuParamD p; p.size = size;
+    CUDA_CHECK(cudaMalloc(&p.val, sizeof(double) * size));
+    CUDA_CHECK(cudaMalloc(&p.grad, sizeof(double) * size));
+    CUDA_CHECK(cudaMalloc(&p.akum, sizeof(double) * size));
+    CUDA_CHECK(cudaMemset(p.akum, 0, sizeof(double) * size));
+    CUDA_CHECK(cudaMalloc(&p.m, sizeof(double) * size));
+    CUDA_CHECK(cudaMemset(p.m, 0, sizeof(double) * size));
+    return p;
+}
+inline void param_upload_d(GpuParamD& p, const std::vector<double>& v) {
+    CUDA_CHECK(cudaMemcpy(p.val, v.data(), sizeof(double) * v.size(), cudaMemcpyHostToDevice));
+}
+inline void param_zero_grad_d(GpuParamD& p) { CUDA_CHECK(cudaMemset(p.grad, 0, sizeof(double) * p.size)); }
+inline void param_adagrad_step_d(GpuParamD& p, double lr) { gpu_adagrad_step_dd(p.val, p.akum, p.grad, lr, p.size); }
+inline void param_adam_step_d(GpuParamD& p, double lr, int langkah_t, double weight_decay = 0.0) { gpu_adam_step_dd(p.val, p.m, p.akum, p.grad, lr, langkah_t, p.size, weight_decay); }
+
+struct Buf { float* val = nullptr; float* grad = nullptr; int size = 0; };
+inline Buf alloc_buf(int size) {
+    Buf b; b.size = size;
+    CUDA_CHECK(cudaMalloc(&b.val, sizeof(float) * size));
+    CUDA_CHECK(cudaMalloc(&b.grad, sizeof(float) * size));
+    return b;
+}
+inline void buf_zero_grad(Buf& b) { CUDA_CHECK(cudaMemset(b.grad, 0, sizeof(float) * b.size)); }
+
+// DBuf -- versi DOUBLE dari Buf, dipakai KHUSUS buat nilai di "jalur residual"
+// (X0, X2, X_out antar block) -- lihat komentar besar di gpu_kernels.cuh
+// (dekat gk_layernorm_forward_din dkk) buat alasan kenapa jalur ini butuh
+// presisi lebih tinggi dari cabang internal block yang tetap float.
+struct DBuf { double* val = nullptr; double* grad = nullptr; int size = 0; };
+inline DBuf alloc_dbuf(int size) {
+    DBuf b; b.size = size;
+    CUDA_CHECK(cudaMalloc(&b.val, sizeof(double) * size));
+    CUDA_CHECK(cudaMalloc(&b.grad, sizeof(double) * size));
+    return b;
+}
+inline void dbuf_zero_grad(DBuf& b) { CUDA_CHECK(cudaMemset(b.grad, 0, sizeof(double) * b.size)); }
+
+// ============================================================================
+// GpuBlock -- satu TransformerBlock, cache SEMUA nilai antara forward yang
+// dibutuhkan backward (persis daftar yang diturunin manual di komentar plan).
+// ============================================================================
+struct GpuBlock {
+    int n_head, d_model, d_head, d_ff, panjang;
+    int batch = 1;   // kapasitas urutan paralel (29 Sep 2026); buffer dialokasi batch*panjang baris
+    std::vector<GpuParam> Wq, Wk, Wv;
+    GpuParam Wo, ln1_g, ln1_b, ln2_g, ln2_b, Wff1, bff1, Wff2, bff2;
+
+    Buf X_norm1;
+    float *invstd1 = nullptr, *xhat1 = nullptr;
+    std::vector<Buf> Q, K, V, KT, mm_qk, scores, scores_masked, attn_w, head_out;
+    Buf concat, attn_out;
+    DBuf X2;  // jalur residual -- double (lihat komentar DBuf)
+    float *invstd2 = nullptr, *xhat2 = nullptr;
+    Buf X2_norm, ff_lin1, ff_pre, ff_hidden, ff_lin2, ff_out;
+    double* X_out = nullptr;   // nilai output blok (jadi input blok berikutnya) -- jalur residual
+    double* dX_in = nullptr;   // gradien akumulasi ke INPUT blok ini -- jalur residual
+    float* mask_grad_scratch = nullptr;  // sink gradien mask (gak pernah dibaca, mask gak punya parameter)
+};
+
+// `batch` (29 Sep 2026): jumlah urutan yang bisa diproses PARALEL dalam satu forward/backward.
+// Buffer baris dialokasi batch*panjang; buffer atensi batch*(panjang x panjang). Bawaan 1 =
+// ukuran lama persis, jadi pemanggil lama (trainer semantik, penilai) tidak berubah.
+inline GpuBlock buat_gpu_block(int d_model, int n_head, int d_ff, int panjang, int batch = 1) {
+    GpuBlock b;
+    b.n_head = n_head; b.d_model = d_model; b.d_head = d_model / n_head; b.d_ff = d_ff; b.panjang = panjang;
+    b.batch = batch;
+    int d_head = b.d_head;
+    const int R = batch * panjang;           // baris total
+    for (int h = 0; h < n_head; ++h) {
+        b.Wq.push_back(alloc_param(d_model * d_head));
+        b.Wk.push_back(alloc_param(d_model * d_head));
+        b.Wv.push_back(alloc_param(d_model * d_head));
+    }
+    b.Wo = alloc_param(d_model * d_model);
+    b.ln1_g = alloc_param(d_model); b.ln1_b = alloc_param(d_model);
+    b.ln2_g = alloc_param(d_model); b.ln2_b = alloc_param(d_model);
+    b.Wff1 = alloc_param(d_model * d_ff); b.bff1 = alloc_param(d_ff);
+    b.Wff2 = alloc_param(d_ff * d_model); b.bff2 = alloc_param(d_model);
+
+    b.X_norm1 = alloc_buf(R * d_model);
+    CUDA_CHECK(cudaMalloc(&b.invstd1, sizeof(float) * R));
+    CUDA_CHECK(cudaMalloc(&b.xhat1, sizeof(float) * R * d_model));
+    for (int h = 0; h < n_head; ++h) {
+        b.Q.push_back(alloc_buf(R * d_head));
+        b.K.push_back(alloc_buf(R * d_head));
+        b.V.push_back(alloc_buf(R * d_head));
+        b.KT.push_back(alloc_buf(batch * d_head * panjang));
+        b.mm_qk.push_back(alloc_buf(batch * panjang * panjang));
+        b.scores.push_back(alloc_buf(batch * panjang * panjang));
+        b.scores_masked.push_back(alloc_buf(batch * panjang * panjang));
+        b.attn_w.push_back(alloc_buf(batch * panjang * panjang));
+        b.head_out.push_back(alloc_buf(R * d_head));
+    }
+    b.concat = alloc_buf(R * d_model);
+    b.attn_out = alloc_buf(R * d_model);
+    b.X2 = alloc_dbuf(R * d_model);
+    CUDA_CHECK(cudaMalloc(&b.invstd2, sizeof(float) * R));
+    CUDA_CHECK(cudaMalloc(&b.xhat2, sizeof(float) * R * d_model));
+    b.X2_norm = alloc_buf(R * d_model);
+    b.ff_lin1 = alloc_buf(R * d_ff);
+    b.ff_pre = alloc_buf(R * d_ff);
+    b.ff_hidden = alloc_buf(R * d_ff);
+    b.ff_lin2 = alloc_buf(R * d_model);
+    b.ff_out = alloc_buf(R * d_model);
+    CUDA_CHECK(cudaMalloc(&b.X_out, sizeof(double) * R * d_model));
+    CUDA_CHECK(cudaMalloc(&b.dX_in, sizeof(double) * R * d_model));
+    CUDA_CHECK(cudaMalloc(&b.mask_grad_scratch, sizeof(float) * panjang * panjang));
+    return b;
+}
+
+// Salin nilai parameter dari TransformerBlock CPU (model.hpp) -- dipakai
+// biar init GPU BYTE-SETARA (dalam presisi float) sama CPU, hindari isu
+// RNG lintas-implementasi kayak yang ketemu di verifikasi MSVC dulu.
+inline void upload_block_from_cpu(GpuBlock& blk, TransformerBlock& cpu) {
+    for (size_t h = 0; h < blk.Wq.size(); ++h) {
+        param_upload(blk.Wq[h], cpu.W_q[h]->nilai);
+        param_upload(blk.Wk[h], cpu.W_k[h]->nilai);
+        param_upload(blk.Wv[h], cpu.W_v[h]->nilai);
+    }
+    param_upload(blk.Wo, cpu.W_o->nilai);
+    param_upload(blk.ln1_g, cpu.ln1_gamma->nilai); param_upload(blk.ln1_b, cpu.ln1_beta->nilai);
+    param_upload(blk.ln2_g, cpu.ln2_gamma->nilai); param_upload(blk.ln2_b, cpu.ln2_beta->nilai);
+    param_upload(blk.Wff1, cpu.W_ff1->nilai); param_upload(blk.bff1, cpu.b_ff1->nilai);
+    param_upload(blk.Wff2, cpu.W_ff2->nilai); param_upload(blk.bff2, cpu.b_ff2->nilai);
+}
+
+// ============================================================================
+// forward_block -- urutan PERSIS multi_head_attention()+FFN di model.hpp.
+// ============================================================================
+// `n_seq` (29 Sep 2026): jumlah urutan aktif (<= blk.batch), masing-masing `panjang` token,
+// ditaruh berurutan (urutan b = baris b*panjang .. (b+1)*panjang-1). Operasi baris berjalan atas
+// n_seq*panjang baris sekaligus; atensi (QK^T, masker, softmax, AV) tetap PER URUTAN -- urutan
+// tidak boleh saling melihat. Bawaan n_seq = 1 = perilaku lama.
+inline void forward_block(GpuBlock& blk, const double* X_in, const float* mask, int n_seq = 1) {
+    int panjang = blk.panjang, d_model = blk.d_model, d_head = blk.d_head, d_ff = blk.d_ff, n_head = blk.n_head;
+    float scale = 1.0f / sqrtf(static_cast<float>(d_head));
+    const int R = n_seq * panjang, TT = panjang * panjang;
+
+    gpu_layernorm_forward_din(X_in, blk.ln1_g.val, blk.ln1_b.val, blk.X_norm1.val, blk.invstd1, blk.xhat1, R, d_model);
+
+    for (int h = 0; h < n_head; ++h) {
+        gpu_matmul_forward(blk.X_norm1.val, blk.Wq[h].val, blk.Q[h].val, R, d_model, d_head);
+        gpu_matmul_forward(blk.X_norm1.val, blk.Wk[h].val, blk.K[h].val, R, d_model, d_head);
+        gpu_matmul_forward(blk.X_norm1.val, blk.Wv[h].val, blk.V[h].val, R, d_model, d_head);
+#ifdef GK_BLOK_DOUBLE
+        for (int s = 0; s < n_seq; ++s) {
+            const int ob = s * panjang * d_head, ot = s * TT;
+            gpu_transpose_forward(blk.K[h].val + ob, blk.KT[h].val + ob, panjang, d_head);
+            gpu_matmul_forward(blk.Q[h].val + ob, blk.KT[h].val + ob, blk.mm_qk[h].val + ot, panjang, d_head, panjang);
+        }
+#else
+        // Semua urutan sekaligus (z = urutan), K dibaca langsung sebagai K^T lewat stride --
+        // transpos & buffer KT tidak dipakai lagi. S = Q K^T.
+        gpu_mm_df64(blk.Q[h].val, d_head, 1, (long long)panjang * d_head,
+                    blk.K[h].val, 1, d_head, (long long)panjang * d_head,
+                    blk.mm_qk[h].val, TT, panjang, panjang, d_head, n_seq, false);
+#endif
+        gpu_scale_forward(blk.mm_qk[h].val, scale, blk.scores[h].val, n_seq * TT);
+        gpu_add_mask_batched_forward(blk.scores[h].val, mask, blk.scores_masked[h].val, R, panjang);
+        gpu_softmax_forward(blk.scores_masked[h].val, blk.attn_w[h].val, R, panjang);
+#ifdef GK_BLOK_DOUBLE
+        for (int s = 0; s < n_seq; ++s) {
+            const int ob = s * panjang * d_head, ot = s * TT;
+            gpu_matmul_forward(blk.attn_w[h].val + ot, blk.V[h].val + ob, blk.head_out[h].val + ob, panjang, panjang, d_head);
+        }
+#else
+        // head_out = attn_w V, semua urutan sekaligus.
+        gpu_mm_df64(blk.attn_w[h].val, panjang, 1, TT,
+                    blk.V[h].val, d_head, 1, (long long)panjang * d_head,
+                    blk.head_out[h].val, (long long)panjang * d_head, panjang, d_head, panjang, n_seq, false);
+#endif
+        gpu_copy_into_cols(blk.head_out[h].val, blk.concat.val, R, d_head, d_model, h * d_head);
+    }
+    gpu_matmul_forward(blk.concat.val, blk.Wo.val, blk.attn_out.val, R, d_model, d_model);
+    gpu_add_mixed_forward(X_in, blk.attn_out.val, blk.X2.val, R * d_model);
+
+    gpu_layernorm_forward_din(blk.X2.val, blk.ln2_g.val, blk.ln2_b.val, blk.X2_norm.val, blk.invstd2, blk.xhat2, R, d_model);
+    gpu_matmul_forward(blk.X2_norm.val, blk.Wff1.val, blk.ff_lin1.val, R, d_model, d_ff);
+    gpu_add_forward(blk.ff_lin1.val, blk.bff1.val, blk.ff_pre.val, R, d_ff, 1);
+    gpu_relu_forward(blk.ff_pre.val, blk.ff_hidden.val, R * d_ff);
+    gpu_matmul_forward(blk.ff_hidden.val, blk.Wff2.val, blk.ff_lin2.val, R, d_ff, d_model);
+    gpu_add_forward(blk.ff_lin2.val, blk.bff2.val, blk.ff_out.val, R, d_model, 1);
+    gpu_add_mixed_forward(blk.X2.val, blk.ff_out.val, blk.X_out, R * d_model);
+}
+
+// ============================================================================
+// backward_block -- KEBALIKAN urutan forward_block, turunan manual (bukan
+// autodiff generik). dX_in (gradien ke X_in) nampung DUA kontribusi:
+// dari X2=tambah(X_in,attn_out) DAN dari X_norm1=layer_norm(X_in,...) --
+// persis semantik akumulasi (+=) tensor.hpp CPU buat tensor yang dipakai
+// lebih dari sekali. Parameter grad (Wq/Wk/.../bff2) DIAKUMULASI (+=),
+// caller WAJIB nolkan semua parameter grad sekali per training step
+// SEBELUM manggil backward_block manapun (persis nolkan_grad CPU).
+// ============================================================================
+inline void backward_block(GpuBlock& blk, const double* X_in, const double* dXout_incoming,
+                            double* dX_in_result, const float* mask, int n_seq = 1) {
+    int panjang = blk.panjang, d_model = blk.d_model, d_head = blk.d_head, d_ff = blk.d_ff, n_head = blk.n_head;
+    float scale = 1.0f / sqrtf(static_cast<float>(d_head));
+    const int R = n_seq * panjang, TT = panjang * panjang;
+    (void)mask;   // masker tak punya parameter; gradiennya tak ditampung (lihat gk_add_mask_batched_backward)
+
+    gpu_zero_d(dX_in_result, R * d_model);
+    dbuf_zero_grad(blk.X2); buf_zero_grad(blk.attn_out); buf_zero_grad(blk.concat);
+    buf_zero_grad(blk.X_norm1); buf_zero_grad(blk.X2_norm);
+    buf_zero_grad(blk.ff_lin1); buf_zero_grad(blk.ff_pre); buf_zero_grad(blk.ff_hidden);
+    buf_zero_grad(blk.ff_lin2); buf_zero_grad(blk.ff_out);
+    for (int h = 0; h < n_head; ++h) {
+        buf_zero_grad(blk.Q[h]); buf_zero_grad(blk.K[h]); buf_zero_grad(blk.V[h]);
+        buf_zero_grad(blk.KT[h]); buf_zero_grad(blk.mm_qk[h]); buf_zero_grad(blk.scores[h]);
+        buf_zero_grad(blk.scores_masked[h]); buf_zero_grad(blk.attn_w[h]); buf_zero_grad(blk.head_out[h]);
+    }
+
+    // X_out = tambah(X2, ff_out) -- campuran double(X2)+float(ff_out)
+    gpu_add_mixed_backward(dXout_incoming, blk.X2.grad, blk.ff_out.grad, R * d_model);
+    // ff_out = tambah(ff_lin2, bff2)
+    gpu_add_backward(blk.ff_out.grad, blk.ff_lin2.grad, blk.bff2.grad, R, d_model, 1);
+    // ff_lin2 = matmul(ff_hidden, Wff2)
+    gpu_matmul_backward(blk.ff_hidden.val, blk.Wff2.val, blk.ff_lin2.grad, blk.ff_hidden.grad, blk.Wff2.grad, R, d_ff, d_model);
+    // ff_hidden = relu(ff_pre)
+    gpu_relu_backward(blk.ff_hidden.grad, blk.ff_pre.val, blk.ff_pre.grad, R * d_ff);
+    // ff_pre = tambah(ff_lin1, bff1)
+    gpu_add_backward(blk.ff_pre.grad, blk.ff_lin1.grad, blk.bff1.grad, R, d_ff, 1);
+    // ff_lin1 = matmul(X2_norm, Wff1)
+    gpu_matmul_backward(blk.X2_norm.val, blk.Wff1.val, blk.ff_lin1.grad, blk.X2_norm.grad, blk.Wff1.grad, R, d_model, d_ff);
+    // X2_norm = layer_norm(X2, ln2) -> kontribusi ke-2 buat dX2 (akumulasi, X2 double)
+    gpu_layernorm_backward_dout(blk.X2_norm.grad, blk.ln2_g.val, blk.xhat2, blk.invstd2, blk.X2.grad, blk.ln2_g.grad, blk.ln2_b.grad, R, d_model);
+
+    // X2 = tambah(X_in, attn_out) -> dX_in_result kontribusi #1, dattn_out
+    gpu_add_mixed_backward(blk.X2.grad, dX_in_result, blk.attn_out.grad, R * d_model);
+    // attn_out = matmul(concat, Wo)
+    gpu_matmul_backward(blk.concat.val, blk.Wo.val, blk.attn_out.grad, blk.concat.grad, blk.Wo.grad, R, d_model, d_model);
+
+    for (int h = 0; h < n_head; ++h) {
+        gpu_copy_from_cols(blk.concat.grad, blk.head_out[h].grad, R, d_head, d_model, h * d_head);
+#ifdef GK_BLOK_DOUBLE
+        for (int s = 0; s < n_seq; ++s) {
+            const int ob = s * panjang * d_head, ot = s * TT;
+            gpu_matmul_backward(blk.attn_w[h].val + ot, blk.V[h].val + ob, blk.head_out[h].grad + ob,
+                                blk.attn_w[h].grad + ot, blk.V[h].grad + ob, panjang, panjang, d_head);
+        }
+#else
+        {
+            const long long sTd = (long long)panjang * d_head;
+            // d attn_w += d head_out * V^T      (B(q=p, j) = V[j*dh + p])
+            gpu_mm_df64(blk.head_out[h].grad, d_head, 1, sTd, blk.V[h].val, 1, d_head, sTd,
+                        blk.attn_w[h].grad, TT, panjang, panjang, d_head, n_seq, true);
+            // dV += attn_w^T * d head_out        (A(j, q=i) = attn_w[i*T + j])
+            gpu_mm_df64(blk.attn_w[h].val, 1, panjang, TT, blk.head_out[h].grad, d_head, 1, sTd,
+                        blk.V[h].grad, sTd, panjang, d_head, panjang, n_seq, true);
+        }
+#endif
+        gpu_softmax_backward(blk.attn_w[h].grad, blk.attn_w[h].val, blk.scores_masked[h].grad, R, panjang);
+        gpu_add_mask_batched_backward(blk.scores_masked[h].grad, blk.scores[h].grad, n_seq * TT);
+        gpu_scale_backward(blk.scores[h].grad, scale, blk.mm_qk[h].grad, n_seq * TT);
+#ifdef GK_BLOK_DOUBLE
+        for (int s = 0; s < n_seq; ++s) {
+            const int ob = s * panjang * d_head, ot = s * TT;
+            gpu_matmul_backward(blk.Q[h].val + ob, blk.KT[h].val + ob, blk.mm_qk[h].grad + ot,
+                                blk.Q[h].grad + ob, blk.KT[h].grad + ob, panjang, d_head, panjang);
+            gpu_transpose_backward(blk.KT[h].grad + ob, blk.K[h].grad + ob, panjang, d_head);
+        }
+#else
+        {
+            const long long sTd = (long long)panjang * d_head;
+            // dQ += dS * K                        (K baris-mayor biasa)
+            gpu_mm_df64(blk.mm_qk[h].grad, panjang, 1, TT, blk.K[h].val, d_head, 1, sTd,
+                        blk.Q[h].grad, sTd, panjang, d_head, panjang, n_seq, true);
+            // dK += dS^T * Q                      (A(j, q=i) = dS[i*T + j])
+            gpu_mm_df64(blk.mm_qk[h].grad, 1, panjang, TT, blk.Q[h].val, d_head, 1, sTd,
+                        blk.K[h].grad, sTd, panjang, d_head, panjang, n_seq, true);
+        }
+#endif
+        gpu_matmul_backward(blk.X_norm1.val, blk.Wq[h].val, blk.Q[h].grad, blk.X_norm1.grad, blk.Wq[h].grad, R, d_model, d_head);
+        gpu_matmul_backward(blk.X_norm1.val, blk.Wk[h].val, blk.K[h].grad, blk.X_norm1.grad, blk.Wk[h].grad, R, d_model, d_head);
+        gpu_matmul_backward(blk.X_norm1.val, blk.Wv[h].val, blk.V[h].grad, blk.X_norm1.grad, blk.Wv[h].grad, R, d_model, d_head);
+    }
+
+    // X_norm1 = layer_norm(X_in, ln1) -> dX_in_result kontribusi #2 (akumulasi, double)
+    gpu_layernorm_backward_dout(blk.X_norm1.grad, blk.ln1_g.val, blk.xhat1, blk.invstd1, dX_in_result, blk.ln1_g.grad, blk.ln1_b.grad, R, d_model);
+}
+
+inline void block_zero_grad(GpuBlock& blk) {
+    for (auto& p : blk.Wq) param_zero_grad(p);
+    for (auto& p : blk.Wk) param_zero_grad(p);
+    for (auto& p : blk.Wv) param_zero_grad(p);
+    param_zero_grad(blk.Wo); param_zero_grad(blk.ln1_g); param_zero_grad(blk.ln1_b);
+    param_zero_grad(blk.ln2_g); param_zero_grad(blk.ln2_b);
+    param_zero_grad(blk.Wff1); param_zero_grad(blk.bff1);
+    param_zero_grad(blk.Wff2); param_zero_grad(blk.bff2);
+}
+inline void block_adagrad_step(GpuBlock& blk, float lr) {
+    for (auto& p : blk.Wq) param_adagrad_step(p, lr);
+    for (auto& p : blk.Wk) param_adagrad_step(p, lr);
+    for (auto& p : blk.Wv) param_adagrad_step(p, lr);
+    param_adagrad_step(blk.Wo, lr); param_adagrad_step(blk.ln1_g, lr); param_adagrad_step(blk.ln1_b, lr);
+    param_adagrad_step(blk.ln2_g, lr); param_adagrad_step(blk.ln2_b, lr);
+    param_adagrad_step(blk.Wff1, lr); param_adagrad_step(blk.bff1, lr);
+    param_adagrad_step(blk.Wff2, lr); param_adagrad_step(blk.bff2, lr);
+}
+// `wd` (weight decay) diterapkan HANYA ke matriks bobot. Bias (`b*`) dan
+// parameter LayerNorm (`ln*`) SENGAJA dikecualikan -- konvensi standar AdamW:
+// keduanya bukan sumber overfitting, dan meredamnya justru merusak kalibrasi
+// skala/pergeseran yang memang jadi tugas mereka.
+inline void block_adam_step(GpuBlock& blk, double lr, int langkah_t, double wd = 0.0) {
+    for (auto& p : blk.Wq) param_adam_step(p, lr, langkah_t, wd);
+    for (auto& p : blk.Wk) param_adam_step(p, lr, langkah_t, wd);
+    for (auto& p : blk.Wv) param_adam_step(p, lr, langkah_t, wd);
+    param_adam_step(blk.Wo, lr, langkah_t, wd);
+    param_adam_step(blk.Wff1, lr, langkah_t, wd);
+    param_adam_step(blk.Wff2, lr, langkah_t, wd);
+    // TANPA weight decay (bias & LayerNorm):
+    param_adam_step(blk.ln1_g, lr, langkah_t); param_adam_step(blk.ln1_b, lr, langkah_t);
+    param_adam_step(blk.ln2_g, lr, langkah_t); param_adam_step(blk.ln2_b, lr, langkah_t);
+    param_adam_step(blk.bff1, lr, langkah_t);  param_adam_step(blk.bff2, lr, langkah_t);
+}
+
+// ============================================================================
+// GpuModel -- level atas: embedding, blocks, layernorm akhir, W_out/b_out,
+// cross-entropy. Mendukung GROWING (blocks.push_back + reinit readout),
+// persis pola train.cpp.
+// ============================================================================
+struct GpuModel {
+    int vocab_size, d_model, n_head, d_ff, seq_len;
+    // Batching paralel (29 Sep 2026): buffer aktivasi dialokasi batch*seq_len baris;
+    // n_aktif = jumlah urutan pada forward TERAKHIR (dipakai backward). Bawaan 1 = perilaku lama.
+    int batch = 1, n_aktif = 1;
+    GpuParamD emb_karakter;  // double: merangkap proyeksi keluaran (weight tying)
+    GpuParam emb_posisi;
+    std::vector<GpuBlock> blocks;
+    GpuParam ln_akhir_g, ln_akhir_b, b_out;
+    // W_out DIHAPUS -- weight tying, proyeksi keluaran memakai emb_karakter
+    // (lihat gk_matmul_tied_* di gpu_kernels.cuh).
+    float* mask = nullptr;
+
+    DBuf X0;  // jalur residual -- double
+    DBuf X_norm_akhir;  // double -- langsung nyambung ke W_out double
+    float *invstd_akhir = nullptr, *xhat_akhir = nullptr;
+    Buf logits_pre, logits;
+    float* probs = nullptr;
+    float* loss_scalar = nullptr;
+    double* dX_last = nullptr;  // jalur residual -- double
+    // Ruang kerja split-K buat gk_matmul_tied_backward_dx_partial. Dialokasi
+    // SEKALI di sini (bukan tiap langkah) -- ukurannya cuma SPLIT_J*seq_len*d_model
+    // double = ~1,6 MB di konfigurasi sekarang.
+    double* dx_parsial = nullptr;
+    // Buffer persisten untuk gradient clipping tanpa sinkronisasi. Dulu
+    // gpu_grad_norm() melakukan cudaMalloc + cudaFree TIAP langkah, plus
+    // cudaMemcpy D2H yang memblokir. Sekarang dialokasi sekali di sini.
+    double* d_sumsq = nullptr;
+    double* d_skala_d = nullptr;
+    float* d_skala_f = nullptr;
+    int* d_token = nullptr;
+    int* d_target = nullptr;
+    float* d_bobot = nullptr;   // bobot loss per baris (SFT, 30 Sep 2026); lihat gpu_forward_batch
+    float* d_loss_baris = nullptr;   // -log p per baris (SFT kontrastif, 2 Nov 2026)
+    float* d_skala_baris = nullptr;  // pengali dlogits per baris (gpu_skala_dlogits_baris)
+};
+
+// `batch` = kapasitas urutan paralel. Blok-bloknya WAJIB dibuat dengan batch yang sama
+// (buat_gpu_block(..., batch)) -- pemanggil yang menambahkan blok.
+inline GpuModel buat_gpu_model(const ModelConfig& cfg, int batch = 1) {
+    GpuModel m;
+    m.batch = batch;
+    const int R = batch * cfg.seq_len;   // baris aktivasi total
+    m.vocab_size = cfg.vocab_size; m.d_model = cfg.d_model; m.n_head = cfg.n_head;
+    m.d_ff = cfg.d_ff; m.seq_len = cfg.seq_len;
+    m.emb_karakter = alloc_param_d(cfg.vocab_size * cfg.d_model);
+    m.emb_posisi = alloc_param(cfg.seq_len * cfg.d_model);
+    m.ln_akhir_g = alloc_param(cfg.d_model); m.ln_akhir_b = alloc_param(cfg.d_model);
+        m.b_out = alloc_param(cfg.vocab_size);
+
+    CUDA_CHECK(cudaMalloc(&m.mask, sizeof(float) * cfg.seq_len * cfg.seq_len));
+    gpu_buat_causal_mask(m.mask, cfg.seq_len);
+
+    CUDA_CHECK(cudaMalloc(&m.dx_parsial, sizeof(double) * SPLIT_J * R * cfg.d_model));
+    CUDA_CHECK(cudaMalloc(&m.d_sumsq, sizeof(double)));
+    CUDA_CHECK(cudaMalloc(&m.d_skala_d, sizeof(double)));
+    CUDA_CHECK(cudaMalloc(&m.d_skala_f, sizeof(float)));
+
+    m.X0 = alloc_dbuf(R * cfg.d_model);
+    m.X_norm_akhir = alloc_dbuf(R * cfg.d_model);
+    CUDA_CHECK(cudaMalloc(&m.invstd_akhir, sizeof(float) * R));
+    CUDA_CHECK(cudaMalloc(&m.xhat_akhir, sizeof(float) * R * cfg.d_model));
+    m.logits_pre = alloc_buf(R * cfg.vocab_size);
+    m.logits = alloc_buf(R * cfg.vocab_size);
+    CUDA_CHECK(cudaMalloc(&m.probs, sizeof(float) * R * cfg.vocab_size));
+    CUDA_CHECK(cudaMalloc(&m.loss_scalar, sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&m.dX_last, sizeof(double) * R * cfg.d_model));
+    CUDA_CHECK(cudaMalloc(&m.d_token, sizeof(int) * R));
+    CUDA_CHECK(cudaMalloc(&m.d_target, sizeof(int) * R));
+    CUDA_CHECK(cudaMalloc(&m.d_bobot, sizeof(float) * R));
+    CUDA_CHECK(cudaMalloc(&m.d_loss_baris, sizeof(float) * R));
+    CUDA_CHECK(cudaMalloc(&m.d_skala_baris, sizeof(float) * R));
+    return m;
+}
+
+// Reinit readout pas grow -- nilai baru dari CPU buat_model()-style init
+// (dilempar dari luar, biar RNG-nya konsisten sama alur train.cpp).
+// SETELAH WEIGHT TYING: yang direinit CUMA ln_akhir + b_out. `emb_karakter`
+// (yang sekarang merangkap proyeksi keluaran) SENGAJA TIDAK direset -- isinya
+// representasi token yang sudah dipelajari ronde sebelumnya, meresetnya akan
+// membuang hasil itu. Beda dari sebelum tying, waktu `W_out` direinit penuh.
+inline void gpu_reinit_readout(GpuModel& m, const TensorPtr& ln_g, const TensorPtr& ln_b,
+                                const TensorPtr& b_out) {
+    param_upload(m.ln_akhir_g, ln_g->nilai); param_upload(m.ln_akhir_b, ln_b->nilai);
+    param_upload(m.b_out, b_out->nilai);
+}
+
+// Gradient clipping norma-global -- pola standar (bukan soal presisi, soal
+// stabilitas): hitung norma L2 gradient SEMUA parameter jadi satu, kalau
+// lebih besar dari max_norm, skalakan SEMUA gradient turun proporsional.
+inline double gpu_grad_norm(GpuModel& m) {
+    double* d_total; CUDA_CHECK(cudaMalloc(&d_total, sizeof(double)));
+    CUDA_CHECK(cudaMemset(d_total, 0, sizeof(double)));
+    gpu_sumsq_d(m.emb_karakter.grad, d_total, m.emb_karakter.size);
+    gpu_sumsq_f(m.emb_posisi.grad, d_total, m.emb_posisi.size);
+    gpu_sumsq_f(m.ln_akhir_g.grad, d_total, m.ln_akhir_g.size);
+    gpu_sumsq_f(m.ln_akhir_b.grad, d_total, m.ln_akhir_b.size);
+
+    gpu_sumsq_f(m.b_out.grad, d_total, m.b_out.size);
+    for (auto& blk : m.blocks) {
+        for (auto& p : blk.Wq) gpu_sumsq_f(p.grad, d_total, p.size);
+        for (auto& p : blk.Wk) gpu_sumsq_f(p.grad, d_total, p.size);
+        for (auto& p : blk.Wv) gpu_sumsq_f(p.grad, d_total, p.size);
+        gpu_sumsq_f(blk.Wo.grad, d_total, blk.Wo.size);
+        gpu_sumsq_f(blk.ln1_g.grad, d_total, blk.ln1_g.size);
+        gpu_sumsq_f(blk.ln1_b.grad, d_total, blk.ln1_b.size);
+        gpu_sumsq_f(blk.ln2_g.grad, d_total, blk.ln2_g.size);
+        gpu_sumsq_f(blk.ln2_b.grad, d_total, blk.ln2_b.size);
+        gpu_sumsq_f(blk.Wff1.grad, d_total, blk.Wff1.size);
+        gpu_sumsq_f(blk.bff1.grad, d_total, blk.bff1.size);
+        gpu_sumsq_f(blk.Wff2.grad, d_total, blk.Wff2.size);
+        gpu_sumsq_f(blk.bff2.grad, d_total, blk.bff2.size);
+    }
+    double total;
+    CUDA_CHECK(cudaMemcpy(&total, d_total, sizeof(double), cudaMemcpyDeviceToHost));
+    cudaFree(d_total);
+    return std::sqrt(total);
+}
+// Varian TANPA sinkronisasi host -- **DIUKUR & TIDAK DIPAKAI (21 Agu 2026)**.
+//
+// Hipotesisnya: `cudaMemcpy` D2H di gpu_grad_norm memblokir CPU sampai seluruh antrean
+// GPU selesai, tiap langkah optimizer, jadi menghapusnya harusnya mempercepat.
+// TERBANTAH oleh pengukuran loop realistis (tanpa sync antar-tahap, 3 putaran
+// diselang-seling): clip via host 23,5 ms/chunk vs clip di device 24,1 ms/chunk --
+// versi "tanpa stall" justru 0,6 ms LEBIH LAMBAT, konsisten di ketiga putaran.
+//
+// Sebabnya: GPU-nya sudah jenuh. CPU mengantre kernel lebih cepat daripada GPU
+// mengeksekusinya, jadi stall D2H tidak memakan waktu nyata -- sementara ongkos
+// tambahannya nyata (kernel penskalaan SELALU diluncurkan walau skala 1,0, dan
+// pemangkasan sesungguhnya cuma terjadi di ~1% langkah).
+//
+// Dipertahankan, tidak dihapus: di GPU yang jauh lebih cepat (mis. L4 di Colab untuk
+// A10) keseimbangan ini bisa berbalik, dan perbandingannya sudah tersedia di
+// engine_gpu/profil_langkah.cu.
+inline void gpu_clip_grad_norm_device(GpuModel& m, double max_norm) {
+    CUDA_CHECK(cudaMemsetAsync(m.d_sumsq, 0, sizeof(double)));
+    gpu_sumsq_d(m.emb_karakter.grad, m.d_sumsq, m.emb_karakter.size);
+    gpu_sumsq_f(m.emb_posisi.grad, m.d_sumsq, m.emb_posisi.size);
+    gpu_sumsq_f(m.ln_akhir_g.grad, m.d_sumsq, m.ln_akhir_g.size);
+    gpu_sumsq_f(m.ln_akhir_b.grad, m.d_sumsq, m.ln_akhir_b.size);
+    gpu_sumsq_f(m.b_out.grad, m.d_sumsq, m.b_out.size);
+    for (auto& blk : m.blocks) {
+        for (auto& p : blk.Wq) gpu_sumsq_f(p.grad, m.d_sumsq, p.size);
+        for (auto& p : blk.Wk) gpu_sumsq_f(p.grad, m.d_sumsq, p.size);
+        for (auto& p : blk.Wv) gpu_sumsq_f(p.grad, m.d_sumsq, p.size);
+        gpu_sumsq_f(blk.Wo.grad, m.d_sumsq, blk.Wo.size);
+        gpu_sumsq_f(blk.ln1_g.grad, m.d_sumsq, blk.ln1_g.size);
+        gpu_sumsq_f(blk.ln1_b.grad, m.d_sumsq, blk.ln1_b.size);
+        gpu_sumsq_f(blk.ln2_g.grad, m.d_sumsq, blk.ln2_g.size);
+        gpu_sumsq_f(blk.ln2_b.grad, m.d_sumsq, blk.ln2_b.size);
+        gpu_sumsq_f(blk.Wff1.grad, m.d_sumsq, blk.Wff1.size);
+        gpu_sumsq_f(blk.bff1.grad, m.d_sumsq, blk.bff1.size);
+        gpu_sumsq_f(blk.Wff2.grad, m.d_sumsq, blk.Wff2.size);
+        gpu_sumsq_f(blk.bff2.grad, m.d_sumsq, blk.bff2.size);
+    }
+    gk_hitung_skala_clip<<<1, 1>>>(m.d_sumsq, max_norm, m.d_skala_f, m.d_skala_d);
+
+    gpu_scale_inplace_d_dev(m.emb_karakter.grad, m.d_skala_d, m.emb_karakter.size);
+    gpu_scale_inplace_f_dev(m.emb_posisi.grad, m.d_skala_f, m.emb_posisi.size);
+    gpu_scale_inplace_f_dev(m.ln_akhir_g.grad, m.d_skala_f, m.ln_akhir_g.size);
+    gpu_scale_inplace_f_dev(m.ln_akhir_b.grad, m.d_skala_f, m.ln_akhir_b.size);
+
+    gpu_scale_inplace_f_dev(m.b_out.grad, m.d_skala_f, m.b_out.size);
+    for (auto& blk : m.blocks) {
+        for (auto& p : blk.Wq) gpu_scale_inplace_f_dev(p.grad, m.d_skala_f, p.size);
+        for (auto& p : blk.Wk) gpu_scale_inplace_f_dev(p.grad, m.d_skala_f, p.size);
+        for (auto& p : blk.Wv) gpu_scale_inplace_f_dev(p.grad, m.d_skala_f, p.size);
+        gpu_scale_inplace_f_dev(blk.Wo.grad, m.d_skala_f, blk.Wo.size);
+        gpu_scale_inplace_f_dev(blk.ln1_g.grad, m.d_skala_f, blk.ln1_g.size);
+        gpu_scale_inplace_f_dev(blk.ln1_b.grad, m.d_skala_f, blk.ln1_b.size);
+        gpu_scale_inplace_f_dev(blk.ln2_g.grad, m.d_skala_f, blk.ln2_g.size);
+        gpu_scale_inplace_f_dev(blk.ln2_b.grad, m.d_skala_f, blk.ln2_b.size);
+        gpu_scale_inplace_f_dev(blk.Wff1.grad, m.d_skala_f, blk.Wff1.size);
+        gpu_scale_inplace_f_dev(blk.bff1.grad, m.d_skala_f, blk.bff1.size);
+        gpu_scale_inplace_f_dev(blk.Wff2.grad, m.d_skala_f, blk.Wff2.size);
+        gpu_scale_inplace_f_dev(blk.bff2.grad, m.d_skala_f, blk.bff2.size);
+    }
+}
+
+// Jalur PRODUKSI: norma ditarik ke host, penskalaan dilewati sama sekali kalau tidak
+// ada yang perlu dipangkas (~99% langkah). Lihat catatan di gpu_clip_grad_norm_device
+// kenapa versi "tanpa sinkronisasi" justru lebih lambat di mesin ini.
+// Mengembalikan norma SEBELUM dipangkas (3 Nov 2026, audit: ambang 200 tak pernah diperiksa sejak d_model 96 batch 1).
+inline double gpu_clip_grad_norm(GpuModel& m, double max_norm) {
+    double norm = gpu_grad_norm(m);
+    if (norm <= max_norm || norm == 0.0) return norm;
+    double skala_d = max_norm / norm;
+    float skala_f = static_cast<float>(skala_d);
+    gpu_scale_inplace_d(m.emb_karakter.grad, skala_d, m.emb_karakter.size);
+    gpu_scale_inplace_f(m.emb_posisi.grad, skala_f, m.emb_posisi.size);
+    gpu_scale_inplace_f(m.ln_akhir_g.grad, skala_f, m.ln_akhir_g.size);
+    gpu_scale_inplace_f(m.ln_akhir_b.grad, skala_f, m.ln_akhir_b.size);
+    gpu_scale_inplace_f(m.b_out.grad, skala_f, m.b_out.size);
+    for (auto& blk : m.blocks) {
+        for (auto& p : blk.Wq) gpu_scale_inplace_f(p.grad, skala_f, p.size);
+        for (auto& p : blk.Wk) gpu_scale_inplace_f(p.grad, skala_f, p.size);
+        for (auto& p : blk.Wv) gpu_scale_inplace_f(p.grad, skala_f, p.size);
+        gpu_scale_inplace_f(blk.Wo.grad, skala_f, blk.Wo.size);
+        gpu_scale_inplace_f(blk.ln1_g.grad, skala_f, blk.ln1_g.size);
+        gpu_scale_inplace_f(blk.ln1_b.grad, skala_f, blk.ln1_b.size);
+        gpu_scale_inplace_f(blk.ln2_g.grad, skala_f, blk.ln2_g.size);
+        gpu_scale_inplace_f(blk.ln2_b.grad, skala_f, blk.ln2_b.size);
+        gpu_scale_inplace_f(blk.Wff1.grad, skala_f, blk.Wff1.size);
+        gpu_scale_inplace_f(blk.bff1.grad, skala_f, blk.bff1.size);
+        gpu_scale_inplace_f(blk.Wff2.grad, skala_f, blk.Wff2.size);
+        gpu_scale_inplace_f(blk.bff2.grad, skala_f, blk.bff2.size);
+    }
+    return norm;
+}
+// Skala SEMUA gradient tanpa syarat (beda dari clip -- ini buat RATA-RATAKAN
+// gradient accumulation, dipanggil SEKALI per grup batch, skala = 1/K).
+inline void gpu_scale_all_grad(GpuModel& m, double skala_d) {
+    float skala_f = static_cast<float>(skala_d);
+    gpu_scale_inplace_d(m.emb_karakter.grad, skala_d, m.emb_karakter.size);
+    gpu_scale_inplace_f(m.emb_posisi.grad, skala_f, m.emb_posisi.size);
+    gpu_scale_inplace_f(m.ln_akhir_g.grad, skala_f, m.ln_akhir_g.size);
+    gpu_scale_inplace_f(m.ln_akhir_b.grad, skala_f, m.ln_akhir_b.size);
+
+    gpu_scale_inplace_f(m.b_out.grad, skala_f, m.b_out.size);
+    for (auto& blk : m.blocks) {
+        for (auto& p : blk.Wq) gpu_scale_inplace_f(p.grad, skala_f, p.size);
+        for (auto& p : blk.Wk) gpu_scale_inplace_f(p.grad, skala_f, p.size);
+        for (auto& p : blk.Wv) gpu_scale_inplace_f(p.grad, skala_f, p.size);
+        gpu_scale_inplace_f(blk.Wo.grad, skala_f, blk.Wo.size);
+        gpu_scale_inplace_f(blk.ln1_g.grad, skala_f, blk.ln1_g.size);
+        gpu_scale_inplace_f(blk.ln1_b.grad, skala_f, blk.ln1_b.size);
+        gpu_scale_inplace_f(blk.ln2_g.grad, skala_f, blk.ln2_g.size);
+        gpu_scale_inplace_f(blk.ln2_b.grad, skala_f, blk.ln2_b.size);
+        gpu_scale_inplace_f(blk.Wff1.grad, skala_f, blk.Wff1.size);
+        gpu_scale_inplace_f(blk.bff1.grad, skala_f, blk.bff1.size);
+        gpu_scale_inplace_f(blk.Wff2.grad, skala_f, blk.Wff2.size);
+        gpu_scale_inplace_f(blk.bff2.grad, skala_f, blk.bff2.size);
+    }
+}
+
+inline void gpu_zero_all_grad(GpuModel& m) {
+    param_zero_grad_d(m.emb_karakter); param_zero_grad(m.emb_posisi);
+    param_zero_grad(m.ln_akhir_g); param_zero_grad(m.ln_akhir_b);
+    param_zero_grad(m.b_out);
+    for (auto& blk : m.blocks) block_zero_grad(blk);
+}
+inline void gpu_adagrad_step_model(GpuModel& m, float lr) {
+    param_adagrad_step_d(m.emb_karakter, static_cast<double>(lr)); param_adagrad_step(m.emb_posisi, lr);
+    param_adagrad_step(m.ln_akhir_g, lr); param_adagrad_step(m.ln_akhir_b, lr);
+    param_adagrad_step(m.b_out, lr);
+    for (auto& blk : m.blocks) block_adagrad_step(blk, lr);
+}
+inline void gpu_adam_step_model(GpuModel& m, double lr, int langkah_t, double wd = 0.0) {
+    // emb_karakter DI-decay: dia matriks bobot, dan sesudah weight tying dia
+    // merangkap proyeksi keluaran -- parameter terbesar sekaligus paling rawan
+    // menghafal (78% anggaran model ada di sini).
+    param_adam_step_d(m.emb_karakter, lr, langkah_t, wd);
+    // emb_posisi TIDAK di-decay: cuma 64 posisi, bukan sumber overfitting.
+    param_adam_step(m.emb_posisi, lr, langkah_t);
+    param_adam_step(m.ln_akhir_g, lr, langkah_t); param_adam_step(m.ln_akhir_b, lr, langkah_t);
+    param_adam_step(m.b_out, lr, langkah_t);
+    for (auto& blk : m.blocks) block_adam_step(blk, lr, langkah_t, wd);
+}
+
+// Batched: token_id/target_id berisi n_seq urutan berurutan (n_seq*seq_len elemen), n_seq <= m.batch.
+// Loss = JUMLAH cross-entropy atas SEMUA n_seq*seq_len baris (sama seperti versi satu urutan
+// yang juga menjumlah, bukan merata-rata) -- jadi gradiennya = jumlah gradien per urutan.
+// `bobot` (HOST, n_seq*seq_len float 0/1, opsional -- SFT 30 Sep 2026): baris berbobot 0 tak ikut loss
+// dan gradiennya nol. nullptr = semua baris ikut (perilaku lama persis).
+// `loss_baris` (HOST, opsional, 2 Nov 2026): diisi -log p(target) per baris (0 utk baris berbobot 0).
+inline float gpu_forward_batch(GpuModel& m, const int* token_id, const int* target_id, int n_seq,
+                               const float* bobot = nullptr, float* loss_baris = nullptr) {
+    if (n_seq < 1 || n_seq > m.batch) { std::cerr << "gpu_forward_batch: n_seq " << n_seq << " di luar kapasitas " << m.batch << "\n"; std::exit(1); }
+    int R = n_seq * m.seq_len, d_model = m.d_model;
+    m.n_aktif = n_seq;
+    CUDA_CHECK(cudaMemcpy(m.d_token, token_id, sizeof(int) * R, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(m.d_target, target_id, sizeof(int) * R, cudaMemcpyHostToDevice));
+    if (bobot) CUDA_CHECK(cudaMemcpy(m.d_bobot, bobot, sizeof(float) * R, cudaMemcpyHostToDevice));
+
+    gpu_embed_forward_tied_rows(m.emb_karakter.val, m.emb_posisi.val, m.d_token, m.X0.val, R, m.seq_len, d_model);
+
+    const double* X_cur = m.X0.val;
+    for (auto& blk : m.blocks) {
+        forward_block(blk, X_cur, m.mask, n_seq);
+        X_cur = blk.X_out;
+    }
+
+    gpu_layernorm_forward_dd(X_cur, m.ln_akhir_g.val, m.ln_akhir_b.val, m.X_norm_akhir.val, m.invstd_akhir, m.xhat_akhir, R, d_model);
+    // Weight tying: proyeksi keluaran pakai emb_karakter (transposnya, tanpa dimaterialisasi)
+    // Kepala terlebur (29 Sep 2026, gpu_kepala_lebur.cuh): bias di dalam kernel proyeksi, CE
+    // langsung menulis dlogits = softmax - onehot ke logits.grad (probs & logits_pre tak dipakai).
+    // Forward validasi pun menulis logits.grad -- tak berbahaya, itu gradien aktivasi.
+    gpu_matmul_tied_forward_bias(m.X_norm_akhir.val, m.emb_karakter.val, m.b_out.val, m.logits.val, R, d_model, m.vocab_size);
+    gpu_ce_lebur(m.logits.val, m.d_target, m.logits.grad, m.loss_scalar, R, m.vocab_size, bobot ? m.d_bobot : nullptr,
+                 loss_baris ? m.d_loss_baris : nullptr);
+
+    float loss_host;
+    CUDA_CHECK(cudaMemcpy(&loss_host, m.loss_scalar, sizeof(float), cudaMemcpyDeviceToHost));
+    if (loss_baris) CUDA_CHECK(cudaMemcpy(loss_baris, m.d_loss_baris, sizeof(float) * R, cudaMemcpyDeviceToHost));
+    return loss_host;
+}
+
+// Kalikan dlogits (logits.grad dari forward terakhir) per baris dengan `skala` (HOST, n_aktif*seq_len float).
+// Dipanggil di antara gpu_forward_batch dan gpu_backward -> gradien = sum_i skala_i * grad(-log p baris i).
+inline void gpu_skala_dlogits_baris(GpuModel& m, const float* skala) {
+    const int R = m.n_aktif * m.seq_len;
+    CUDA_CHECK(cudaMemcpy(m.d_skala_baris, skala, sizeof(float) * R, cudaMemcpyHostToDevice));
+    gpu_skala_baris(m.logits.grad, m.d_skala_baris, R, m.vocab_size);
+}
+
+// token_id/target_id: HOST int vector, panjang seq_len. Loss dikembalikan
+// (host float, satu-satunya download di tengah -- buat logging).
+inline float gpu_forward(GpuModel& m, const std::vector<int>& token_id, const std::vector<int>& target_id) {
+    return gpu_forward_batch(m, token_id.data(), target_id.data(), 1);
+}
+
+// Upload SELURUH nilai model dari CPU (model.hpp) ke GpuModel -- dipakai
+// buat init (titik awal presisi float SETARA CPU double) di test korektnes
+// MAUPUN benchmark (CPU model cuma dipakai sekali buat kasih nilai awal
+// yang valid, gak ikut training).
+inline void gpu_upload_model_from_cpu(GpuModel& gm, ModelTransformer& cpu) {
+    param_upload_d(gm.emb_karakter, cpu.emb_karakter->nilai);
+    param_upload(gm.emb_posisi, cpu.emb_posisi->nilai);
+    param_upload(gm.ln_akhir_g, cpu.ln_akhir_gamma->nilai);
+    param_upload(gm.ln_akhir_b, cpu.ln_akhir_beta->nilai);
+
+    param_upload(gm.b_out, cpu.b_out->nilai);
+    for (size_t i = 0; i < cpu.blocks.size(); ++i) upload_block_from_cpu(gm.blocks[i], cpu.blocks[i]);
+}
+
+// nolkan_grad_dulu=false -- buat GRADIENT ACCUMULATION (efek setara batching,
+// lihat komentar di test_gpu_trajectory_full.cu): grad PARAMETER (bukan
+// buffer cache internal, itu tetap selalu dinolkan) TIDAK dinolkan, biar
+// numpuk lintas beberapa chunk sebelum optimizer step (rata-rata gradient
+// atas beberapa sample, persis efek batch, meredam noise per-sample).
+// ============================================================================
+// UNDUH bobot GPU -> ModelTransformer CPU (kebalikan gpu_upload_model_from_cpu).
+// Ini fondasi buat DUA fitur produksi sekaligus, TANPA nulis ulang logika yang
+// udah terverifikasi di sisi CPU:
+//   1. Checkpoint -- unduh lalu panggil simpan_model() yang SUDAH ADA, jadi
+//      format file-nya DIJAMIN identik sama checkpoint bikinan train.cpp
+//      (bisa saling tukar, gak ada resiko salah urutan/skema).
+//   2. Generate teks -- unduh lalu panggil generate_teks() yang SUDAH ADA.
+//      Generate butuh panjang jendela VARIABEL (< seq_len pas awal) dan
+//      sampling discrete_distribution; nulis ulang itu di GPU beresiko beda
+//      halus, sementara untungnya nol -- generate cuma 60 token sekali per
+//      epoch, waktunya gak kerasa.
+// val_master (double) yang diunduh, bukan val (float) -- itu sumber kebenaran.
+// ============================================================================
+inline void param_download(GpuParam& p, std::vector<double>& v) {
+    CUDA_CHECK(cudaMemcpy(v.data(), p.val_master, sizeof(double) * v.size(), cudaMemcpyDeviceToHost));
+}
+inline void param_download_d(GpuParamD& p, std::vector<double>& v) {
+    CUDA_CHECK(cudaMemcpy(v.data(), p.val, sizeof(double) * v.size(), cudaMemcpyDeviceToHost));
+}
+inline void download_block_to_cpu(GpuBlock& blk, TransformerBlock& cpu) {
+    for (size_t h = 0; h < blk.Wq.size(); ++h) {
+        param_download(blk.Wq[h], cpu.W_q[h]->nilai);
+        param_download(blk.Wk[h], cpu.W_k[h]->nilai);
+        param_download(blk.Wv[h], cpu.W_v[h]->nilai);
+    }
+    param_download(blk.Wo, cpu.W_o->nilai);
+    param_download(blk.ln1_g, cpu.ln1_gamma->nilai); param_download(blk.ln1_b, cpu.ln1_beta->nilai);
+    param_download(blk.ln2_g, cpu.ln2_gamma->nilai); param_download(blk.ln2_b, cpu.ln2_beta->nilai);
+    param_download(blk.Wff1, cpu.W_ff1->nilai); param_download(blk.bff1, cpu.b_ff1->nilai);
+    param_download(blk.Wff2, cpu.W_ff2->nilai); param_download(blk.bff2, cpu.b_ff2->nilai);
+}
+// PRASYARAT: `cpu` harus sudah dialokasi dengan bentuk yang SAMA (jumlah block,
+// dimensi) -- fungsi ini cuma nyalin nilai, gak ngalokasi ulang.
+inline void gpu_download_model_to_cpu(GpuModel& gm, ModelTransformer& cpu) {
+    param_download_d(gm.emb_karakter, cpu.emb_karakter->nilai);
+    param_download(gm.emb_posisi, cpu.emb_posisi->nilai);
+    param_download(gm.ln_akhir_g, cpu.ln_akhir_gamma->nilai);
+    param_download(gm.ln_akhir_b, cpu.ln_akhir_beta->nilai);
+
+    param_download(gm.b_out, cpu.b_out->nilai);
+    for (size_t i = 0; i < cpu.blocks.size(); ++i) download_block_to_cpu(gm.blocks[i], cpu.blocks[i]);
+}
+
+// Nolkan SELURUH state optimizer (akum/v buat AdaGrad & Adam, plus m buat Adam).
+// Dipakai di BATAS RONDE growing -- niru train.cpp yang bikin
+// `std::vector<AdagradState> adagrad(parameter.size())` BARU tiap ronde, jadi
+// state optimizer semua parameter (bukan cuma readout yang direinit) ikut reset.
+inline void param_reset_opt(GpuParam& p) {
+    CUDA_CHECK(cudaMemset(p.akum, 0, sizeof(double) * p.size));
+    CUDA_CHECK(cudaMemset(p.m, 0, sizeof(double) * p.size));
+}
+inline void param_reset_opt_d(GpuParamD& p) {
+    CUDA_CHECK(cudaMemset(p.akum, 0, sizeof(double) * p.size));
+    CUDA_CHECK(cudaMemset(p.m, 0, sizeof(double) * p.size));
+}
+inline void gpu_reset_optimizer_state(GpuModel& m) {
+    param_reset_opt_d(m.emb_karakter); param_reset_opt(m.emb_posisi);
+    param_reset_opt(m.ln_akhir_g); param_reset_opt(m.ln_akhir_b);
+    param_reset_opt(m.b_out);
+    for (auto& blk : m.blocks) {
+        for (auto& p : blk.Wq) param_reset_opt(p);
+        for (auto& p : blk.Wk) param_reset_opt(p);
+        for (auto& p : blk.Wv) param_reset_opt(p);
+        param_reset_opt(blk.Wo); param_reset_opt(blk.ln1_g); param_reset_opt(blk.ln1_b);
+        param_reset_opt(blk.ln2_g); param_reset_opt(blk.ln2_b);
+        param_reset_opt(blk.Wff1); param_reset_opt(blk.bff1);
+        param_reset_opt(blk.Wff2); param_reset_opt(blk.bff2);
+    }
+}
+
+// ============================================================================
+// STATE OPTIMIZER: kumpulkan / unduh / unggah  -- dipakai resume PER-EPOCH.
+//
+// KENAPA ADA. Sampai 29 Agt 2026 checkpoint cuma menyimpan BOBOT, sehingga resume
+// hanya mungkin di batas RONDE (`ronde_mulai = cfg.n_layer`). Satu ronde di
+// produksi berdurasi 5-9 jam, dan dengan n_layer=4 bisa 13 jam -- artinya tidak
+// ada titik berhenti aman di dalamnya. Menjalankan laptop nonstop sepanjang itu
+// tidak realistis, apalagi kalau eksperimen makin dalam.
+//
+// Untuk melanjutkan di TENGAH ronde, tiga hal harus ikut tersimpan: momentum
+// Adam (m), second moment (akum), dan posisi langkah untuk jadwal lr. Yang dua
+// pertama ada di GPU dan diurus di sini.
+//
+// URUTANNYA HARUS TETAP dan sama antara simpan & muat -- disamakan dengan
+// gpu_reset_optimizer_state() di atas supaya mudah diperiksa berdampingan.
+struct SlotOpt { double* m; double* akum; int size; };
+
+inline std::vector<SlotOpt> gpu_slot_optimizer(GpuModel& mdl) {
+    std::vector<SlotOpt> s;
+    auto tambah  = [&](GpuParam& p)  { s.push_back({p.m, p.akum, p.size}); };
+    auto tambahD = [&](GpuParamD& p) { s.push_back({p.m, p.akum, p.size}); };
+    tambahD(mdl.emb_karakter); tambah(mdl.emb_posisi);
+    tambah(mdl.ln_akhir_g); tambah(mdl.ln_akhir_b); tambah(mdl.b_out);
+    for (auto& blk : mdl.blocks) {
+        for (auto& p : blk.Wq) tambah(p);
+        for (auto& p : blk.Wk) tambah(p);
+        for (auto& p : blk.Wv) tambah(p);
+        tambah(blk.Wo); tambah(blk.ln1_g); tambah(blk.ln1_b);
+        tambah(blk.ln2_g); tambah(blk.ln2_b);
+        tambah(blk.Wff1); tambah(blk.bff1);
+        tambah(blk.Wff2); tambah(blk.bff2);
+    }
+    return s;
+}
+
+inline long long gpu_ukuran_state_optimizer(GpuModel& mdl) {
+    long long n = 0;
+    for (auto& s : gpu_slot_optimizer(mdl)) n += 2LL * s.size;
+    return n * static_cast<long long>(sizeof(double));
+}
+
+inline void gpu_unduh_state_optimizer(GpuModel& mdl, std::vector<double>& keluar) {
+    auto slot = gpu_slot_optimizer(mdl);
+    size_t total = 0;
+    for (auto& s : slot) total += 2u * static_cast<size_t>(s.size);
+    keluar.resize(total);
+    size_t off = 0;
+    for (auto& s : slot) {
+        CUDA_CHECK(cudaMemcpy(keluar.data() + off, s.m, sizeof(double) * s.size,
+                              cudaMemcpyDeviceToHost)); off += s.size;
+        CUDA_CHECK(cudaMemcpy(keluar.data() + off, s.akum, sizeof(double) * s.size,
+                              cudaMemcpyDeviceToHost)); off += s.size;
+    }
+}
+
+inline bool gpu_unggah_state_optimizer(GpuModel& mdl, const std::vector<double>& masuk) {
+    auto slot = gpu_slot_optimizer(mdl);
+    size_t total = 0;
+    for (auto& s : slot) total += 2u * static_cast<size_t>(s.size);
+    if (masuk.size() != total) return false;   // jumlah parameter beda -> tolak, jangan diam-diam salah
+    size_t off = 0;
+    for (auto& s : slot) {
+        CUDA_CHECK(cudaMemcpy(s.m, masuk.data() + off, sizeof(double) * s.size,
+                              cudaMemcpyHostToDevice)); off += s.size;
+        CUDA_CHECK(cudaMemcpy(s.akum, masuk.data() + off, sizeof(double) * s.size,
+                              cudaMemcpyHostToDevice)); off += s.size;
+    }
+    return true;
+}
+
+inline void gpu_backward(GpuModel& m, bool nolkan_grad_dulu = true) {
+    // Memakai n_aktif urutan dari gpu_forward_batch terakhir.
+    int panjang = m.n_aktif * m.seq_len, d_model = m.d_model;
+    if (nolkan_grad_dulu) gpu_zero_all_grad(m);
+    // Gradient AKTIVASI (bukan parameter) WAJIB dinolkan TIAP chunk, gak peduli
+    // gradient accumulation aktif atau enggak -- yang boleh numpuk lintas chunk
+    // cuma grad PARAMETER (di gpu_zero_all_grad).
+    // logits.grad TIDAK dinolkan: sudah DITIMPA (bukan ditambah) oleh gpu_ce_lebur di forward.
+    dbuf_zero_grad(m.X_norm_akhir);
+    gpu_zero_d(m.X0.grad, panjang * d_model);
+    // dX_last: gradient masuk ke blok TERAKHIR. Ditulis pakai += sama
+    // kernel layernorm-backward, jadi WAJIB dinolkan dulu -- kalau enggak,
+    // isinya jadi jumlah gradient SEMUA langkah training sebelumnya, dan
+    // gradient palsu itu nyebar ke SELURUH block + embedding lewat rantai
+    // backward_block (cuma W_out/b_out/ln_akhir yang lolos, karena dihitung
+    // SEBELUM titik ini) -- persis pola "loss mentok abis beberapa ratus
+    // langkah" yang lama gak ketemu sebabnya.
+    gpu_zero_d(m.dX_last, panjang * d_model);
+
+    // dlogits sudah ada di logits.grad (gpu_ce_lebur). Gradien b_out = jumlah kolomnya.
+    gpu_jumlah_kolom_tambah(m.logits.grad, m.b_out.grad, panjang, m.vocab_size);
+    // Gradien proyeksi keluaran MENAMBAH ke emb_karakter.grad -- jalur kedua weight tying
+    gpu_matmul_tied_backward(m.X_norm_akhir.val, m.emb_karakter.val, m.logits.grad,
+                              m.X_norm_akhir.grad, m.emb_karakter.grad, m.dx_parsial,
+                              panjang, d_model, m.vocab_size);
+    gpu_layernorm_backward_dd(m.X_norm_akhir.grad, m.ln_akhir_g.val, m.xhat_akhir, m.invstd_akhir, m.dX_last, m.ln_akhir_g.grad, m.ln_akhir_b.grad, panjang, d_model);
+
+    int n_layer = static_cast<int>(m.blocks.size());
+    for (int i = n_layer - 1; i >= 0; --i) {
+        const double* X_in = (i == 0) ? m.X0.val : m.blocks[i - 1].X_out;
+        const double* dXout = (i == n_layer - 1) ? m.dX_last : m.blocks[i + 1].dX_in;
+        backward_block(m.blocks[i], X_in, dXout, m.blocks[i].dX_in, m.mask, m.n_aktif);
+    }
+    gpu_embed_backward_tied_rows(m.blocks[0].dX_in, m.d_token, m.emb_karakter.grad, m.emb_posisi.grad, panjang, m.seq_len, d_model);
+}

@@ -1,0 +1,149 @@
+// Disertakan di AKHIR gpu_kernels.cuh (butuh GK_TS, GK_RB, CUDA_CHECK dari sana).
+//
+// ============================================================================
+// MATMUL BLOK df64 UMUM (29 Sep 2026) -- pengganti gk_matmul_*_tiled (akumulator double).
+//
+// Kernel lama menyimpan operand float di shared memory sebagai DOUBLE dan menjumlah dalam
+// double (warisan penolakan akumulator float 19 Agu, -5,3%) -- jadi ~46% waktu langkah batched
+// adalah aritmetika FP64 (1/64 laju di RTX 3060). Di sini: perkalian dua float dibuat EKSAK
+// (two-prod: p + fmaf(a,b,-p)), penjumlahan two-sum pasangan float (~48 bit) -- presisi setara
+// akumulator double, jalan di unit FP32. Ditambah register blocking (GK_RB x GK_RB per thread).
+//
+// Satu kernel untuk semua bentuk lewat stride:
+//   C(i,j) [=|+=] sum_q A(i,q) * B(q,j)
+//   A(i,q) = a[z*strideA + i*sa_i + q*sa_q],  B(q,j) = b[z*strideB + q*sb_q + j*sb_j]
+//   C(i,j) = c[z*strideC + i*n + j]           (z = indeks batch)
+// Reduksi panjang dengan keluaran kecil (gradien bobot, mis. 116x29 dari 1024 baris) dipecah
+// SPLIT-K ke buffer parsial double + reduksi berurutan -> tetap deterministik.
+// ============================================================================
+#pragma once
+#include <algorithm>
+
+__device__ __forceinline__ void df_fma_ff(float a, float b, float& s_hi, float& s_lo) {
+    float p = a * b;
+    float e = fmaf(a, b, -p);            // a*b = p + e EKSAK
+    float t = s_hi + p;
+    float bb = t - s_hi;
+    float te = (s_hi - (t - bb)) + (p - bb);
+    s_hi = t;
+    s_lo += te + e;
+}
+
+template <int RBK>
+__global__ void gk_mm_df64(const float* __restrict__ a, int sa_i, int sa_q, long long strideA,
+                           const float* __restrict__ b, int sb_q, int sb_j, long long strideB,
+                           float* __restrict__ c, double* __restrict__ parsial, long long strideC,
+                           int m, int n, int K, int S, bool akumulasi) {
+    constexpr int UBK = GK_TS * RBK;
+    __shared__ float As[GK_TS][UBK + 1];   // [q][i]
+    __shared__ float Bs[GK_TS][UBK + 1];   // [q][j]
+    const int tx = threadIdx.x, ty = threadIdx.y, tid = ty * GK_TS + tx;
+    const int ib = blockIdx.y * UBK, jb = blockIdx.x * UBK;
+    const int z = blockIdx.z / S, s = blockIdx.z % S;
+    const int per = (K + S - 1) / S;
+    const int q_awal = s * per, q_akhir = min(K, q_awal + per);
+    const float* A = a + z * strideA;
+    const float* B = b + z * strideB;
+    float sh[RBK][RBK], sl[RBK][RBK];
+    #pragma unroll
+    for (int r = 0; r < RBK; ++r)
+        #pragma unroll
+        for (int t = 0; t < RBK; ++t) { sh[r][t] = 0.f; sl[r][t] = 0.f; }
+
+    for (int q0 = q_awal; q0 < q_akhir; q0 += GK_TS) {
+        // Muat ubin: dimensi ber-stride 1 dibuat tercepat supaya coalesced.
+        for (int t = tid; t < UBK * GK_TS; t += GK_TS * GK_TS) {
+            int r, q;
+            if (sa_q == 1) { r = t / GK_TS; q = t % GK_TS; } else { q = t / UBK; r = t % UBK; }
+            As[q][r] = (ib + r < m && q0 + q < q_akhir) ? A[(size_t)(ib + r) * sa_i + (size_t)(q0 + q) * sa_q] : 0.f;
+            if (sb_j == 1) { q = t / UBK; r = t % UBK; } else { r = t / GK_TS; q = t % GK_TS; }
+            Bs[q][r] = (jb + r < n && q0 + q < q_akhir) ? B[(size_t)(q0 + q) * sb_q + (size_t)(jb + r) * sb_j] : 0.f;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int q = 0; q < GK_TS; ++q) {
+            float av[RBK], bv[RBK];
+            #pragma unroll
+            for (int r = 0; r < RBK; ++r) { av[r] = As[q][ty + GK_TS * r]; bv[r] = Bs[q][tx + GK_TS * r]; }
+            #pragma unroll
+            for (int r = 0; r < RBK; ++r)
+                #pragma unroll
+                for (int t = 0; t < RBK; ++t) df_fma_ff(av[r], bv[t], sh[r][t], sl[r][t]);
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int r = 0; r < RBK; ++r) {
+        const int i = ib + ty + GK_TS * r;
+        #pragma unroll
+        for (int t = 0; t < RBK; ++t) {
+            const int j = jb + tx + GK_TS * t;
+            if (i < m && j < n) {
+                if (S > 1) {
+                    parsial[((size_t)blockIdx.z) * m * n + (size_t)i * n + j] = (double)sh[r][t] + (double)sl[r][t];
+                } else {
+                    float v = sh[r][t] + sl[r][t];
+                    float* C = c + z * strideC + (size_t)i * n + j;
+                    if (akumulasi) *C += v; else *C = v;
+                }
+            }
+        }
+    }
+}
+__global__ void gk_mm_reduksi_parsial(const double* __restrict__ parsial, float* __restrict__ c,
+                                      long long strideC, int m, int n, int S, int batch, bool akumulasi) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long mn = (long long)m * n;
+    if (idx >= mn * batch) return;
+    int z = (int)(idx / mn); long long e = idx % mn;
+    double acc = 0.0;
+    for (int s = 0; s < S; ++s) acc += parsial[((size_t)z * S + s) * mn + e];
+    float* C = c + z * strideC + e;
+    if (akumulasi) *C += static_cast<float>(acc); else *C = static_cast<float>(acc);
+}
+// Ruang kerja parsial split-K, tumbuh sesuai kebutuhan (tak pernah dibebaskan).
+inline double* gk_ruang_parsial(size_t n_double) {
+    static double* buf = nullptr;
+    static size_t kapasitas = 0;
+    if (n_double > kapasitas) {
+        if (buf) CUDA_CHECK(cudaFree(buf));
+        CUDA_CHECK(cudaMalloc(&buf, sizeof(double) * n_double));
+        kapasitas = n_double;
+    }
+    return buf;
+}
+inline void gpu_mm_df64(const float* a, int sa_i, int sa_q, long long strideA,
+                        const float* b, int sb_q, int sb_j, long long strideB,
+                        float* c, long long strideC, int m, int n, int K, int batch, bool akumulasi) {
+    dim3 block(GK_TS, GK_TS);
+    const int SASARAN = 120;   // ~4 blok per SM di 30 SM
+    const long long ubin4 = (long long)((m + 63) / 64) * ((n + 63) / 64) * batch;
+    const bool pakai4 = ubin4 >= SASARAN / 2;
+    const int ub = pakai4 ? GK_TS * GK_RB : GK_TS;
+    const long long ubin = (long long)((m + ub - 1) / ub) * ((n + ub - 1) / ub) * batch;
+    int S = 1;
+    if (ubin < SASARAN && K >= 128) {
+        S = (int)((SASARAN + ubin - 1) / ubin);
+        S = std::min(S, K / 64);
+        S = std::min(S, 32);
+        if (S < 1) S = 1;
+    }
+    double* parsial = (S > 1) ? gk_ruang_parsial((size_t)S * m * n * batch) : nullptr;
+    dim3 grid((n + ub - 1) / ub, (m + ub - 1) / ub, batch * S);
+    if (pakai4) gk_mm_df64<GK_RB><<<grid, block>>>(a, sa_i, sa_q, strideA, b, sb_q, sb_j, strideB, c, parsial, strideC, m, n, K, S, akumulasi);
+    else        gk_mm_df64<1><<<grid, block>>>(a, sa_i, sa_q, strideA, b, sb_q, sb_j, strideB, c, parsial, strideC, m, n, K, S, akumulasi);
+    if (S > 1) {
+        long long total = (long long)m * n * batch;
+        gk_mm_reduksi_parsial<<<(unsigned)((total + 255) / 256), 256>>>(parsial, c, strideC, m, n, S, batch, akumulasi);
+    }
+}
+// Bentuk standar (baris-mayor), dipakai pembungkus gpu_matmul_forward/backward.
+inline void gpu_mm_df64_forward(const float* a, const float* b, float* c, int m, int k, int n) {
+    gpu_mm_df64(a, k, 1, 0, b, n, 1, 0, c, 0, m, n, k, 1, false);
+}
+inline void gpu_mm_df64_backward(const float* a, const float* b, const float* dc, float* da, float* db, int m, int k, int n) {
+    // da[m x k] += dc[m x n] * b^T      (B(q=j, p) = b[p*n + j])
+    gpu_mm_df64(dc, n, 1, 0, b, 1, n, 0, da, 0, m, k, n, 1, true);
+    // db[k x n] += a^T[k x m] * dc      (A(p, q=i) = a[i*k + p])
+    gpu_mm_df64(a, 1, k, 0, dc, n, 1, 0, db, 0, k, n, m, 1, true);
+}

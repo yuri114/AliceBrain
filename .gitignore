@@ -1,0 +1,73 @@
+# DAFTAR PUTIH: abaikan SEMUA, lalu izinkan program inti AliceBrain saja.
+# Data (korpus, termasuk dataset open source), checkpoint, exe/obj, log, dan script uji TIDAK ikut.
+# Menambah file baru ke repo = tambahkan baris "!" di bawah dengan sengaja.
+/*
+!/.gitignore
+!/.gitattributes
+!/README.md
+
+# --- engine CPU (autograd, model, format checkpoint) ---
+!/engine/
+/engine/*
+!/engine/tensor.hpp
+!/engine/model.hpp
+!/engine/semantik_ops.hpp
+
+# --- engine GPU (CUDA): kernel, trainer pretraining/SFT/DPO, skor ---
+!/engine_gpu/
+/engine_gpu/*
+!/engine_gpu/gpu_*.cuh
+!/engine_gpu/train_gpu.cu
+!/engine_gpu/latih_*_gpu.cu
+!/engine_gpu/skor_sft_gpu.cu
+!/engine_gpu/skor_sft_gpu_batch.cu
+
+# --- tokenizer BPE ---
+!/tokenizer/
+/tokenizer/*
+!/tokenizer/bpe.hpp
+!/tokenizer/bpe_cli.cpp
+!/tokenizer/latih_vocab.cpp
+
+# --- generate & alat program di root ---
+!/generate.cpp
+!/generate_konteks.cpp
+!/generate_ringan.cpp
+!/generate_util.hpp
+!/buat_sft.cpp
+!/latih_semantik.cpp
+!/pilih_mmi.py
+!/hasilkan_dialog.py
+!/bersihkan_generasi.py
+!/jalankan_lokal.py
+!/perpanjang_posisi.py
+
+# --- modul yang DI-IMPORT data_prep/colab (dependensi, bukan dijalankan sebagai uji) ---
+!/hasilkan_makna.py
+!/klasifikasi_gagal.py
+!/uji_berpasangan.py
+!/uji_bicara.py
+!/uji_bicara_gerbang.py
+!/uji_bicara_konteks.py
+!/uji_data_peka.py
+!/uji_fakta_claude.py
+!/uji_pasangan_s.py
+!/ukur_kolam_domain.py
+
+# --- resep training & build ---
+!/jalankan_*.ps1
+!/build_msvc.ps1
+
+# --- persiapan data (script saja; folder dataset xpersona TIDAK) ---
+!/data_prep/
+/data_prep/*
+!/data_prep/*.py
+
+# --- Colab (notebook & script; tanpa zip/b64 bundel) ---
+!/colab/
+/colab/*
+!/colab/*.ipynb
+!/colab/*.py
+
+__pycache__/
+*.pyc
