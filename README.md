@@ -18,6 +18,15 @@ Tujuan tahap sekarang: **bisa bercakap-cakap dengan wajar di domain obrolan seha
 | Pemilihan balasan | kolam 8 calon (nucleus) + MMI (`pilih_mmi.py`) |
 | Korpus | ~113 juta token dialog sintetis berbahasa Indonesia |
 
+Ukuran model yang sudah dilatih (semua 2 lapis, 4 head, d_ff = 4 × d_model, vocab 8.000):
+
+| Model | d_model | Parameter | Status |
+|---|---|---|---|
+| d116 | 116 | 1.268.688 | selesai |
+| d232 | 232 | 3.175.264 | selesai |
+| d464 | 464 | 8.926.080 | selesai, **model terbaik** |
+| d696 | 696 | 17.260.448 | sedang dilatih |
+
 ## Progres
 
 - **Model terbaik:** d464 (8,9 juta parameter), pretraining → SFT → DPO 3 putaran, + pemilihan MMI.
