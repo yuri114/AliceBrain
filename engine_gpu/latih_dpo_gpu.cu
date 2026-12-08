@@ -79,6 +79,7 @@ static HasilDpo dpo_val(GpuModel& m, const std::vector<Contoh>& W, const std::ve
 
 #ifndef DPO_TANPA_MAIN
 int main(int argc, char** argv) {
+    std::cout << "versi exe: " << ALICE_VERSI << "\n";
     if (argc < 16) {
         std::cerr << "pakai: latih_dpo_gpu.exe <ckpt_awal> <keluar.bin> <menang.bin> <kalah.bin> <ref_menang.txt> <ref_kalah.txt> "
                      "<val_menang.bin> <val_kalah.bin> <ref_val_menang.txt> <ref_val_kalah.txt> <sft_val.bin> <epoch> <lr> "

@@ -61,10 +61,12 @@ Ukuran model yang sudah dilatih (semua 2 lapis, 4 head, d_ff = 4 × d_model, voc
 Butuh CUDA Toolkit + MSVC (host compiler `nvcc` di Windows). Jalankan dari root repo:
 
 ```
-nvcc -O2 -std=c++17 engine_gpu/train_gpu.cu      -o train_gpu.exe       # pretraining
-nvcc -O2 -std=c++17 engine_gpu/latih_sft_gpu.cu  -o latih_sft_gpu.exe   # SFT
-nvcc -O2 -std=c++17 engine_gpu/latih_dpo_gpu.cu  -o latih_dpo_gpu.exe   # DPO
-nvcc -O2 -std=c++17 engine_gpu/skor_sft_gpu.cu   -o skor_sft_gpu.exe    # skor log-prob balasan
+powershell -ExecutionPolicy Bypass -File build_gpu.ps1
 ```
+
+Skrip ini membangun `train_gpu_cepat.exe` (pretraining), `latih_sft_gpu.exe` (SFT), `latih_dpo_gpu.exe` (DPO), dan
+`skor_sft_gpu.exe` (skor log-prob balasan) dengan flag produksi, lalu menanam hash commit git di tiap exe. Hash itu
+dicetak di baris pertama log (`versi exe: <hash>`, akhiran `-dirty` bila ada perubahan yang belum di-commit), jadi setiap
+hasil bisa dilacak ke kode persisnya.
 
 Resep tiap run ada di `jalankan_*.ps1`. Data dan checkpoint tidak disertakan di repo ini.

@@ -44,6 +44,7 @@
 #include <limits>
 #include <cstdint>
 #include "gpu_transformer.cuh"
+#include "gpu_berkas.cuh"
 
 constexpr int WARMUP_STEPS = 100;
 constexpr double MAX_GRAD_NORM = 200.0;
@@ -171,9 +172,12 @@ static void simpan_state(const std::string& path, const StateSft& s) {
     uint64_t nb = s.bobot.size();
     f.write(reinterpret_cast<const char*>(&nb), 8);
     f.write(reinterpret_cast<const char*>(s.bobot.data()), sizeof(double) * nb);
+    f.flush();
+    const bool ok = static_cast<bool>(f);
     f.close();
-    std::remove(path.c_str());
-    std::rename((path + ".tmp").c_str(), path.c_str());
+    // Audit 8 Des: dulu gagal tulis tak dicek dan remove+rename meninggalkan celah tanpa state sama sekali.
+    if (!ok) { std::cerr << "!! gagal menulis " << path << ".tmp -- state lama TIDAK diubah\n"; return; }
+    ganti_atomik(path + ".tmp", path);
 }
 static bool muat_state(const std::string& path, StateSft& s) {
     std::ifstream f(path, std::ios::binary);
@@ -187,9 +191,11 @@ static bool muat_state(const std::string& path, StateSft& s) {
     f.read(reinterpret_cast<char*>(&s.loss_akum), 8);
     f.read(reinterpret_cast<char*>(&s.tok_akum), 8);
     f.read(reinterpret_cast<char*>(&s.val_terbaik), 8);
-    uint32_t lr; f.read(reinterpret_cast<char*>(&lr), 4);
+    uint32_t lr = 0; f.read(reinterpret_cast<char*>(&lr), 4);
+    if (!f || lr == 0 || lr > (1u << 20)) return false;            // audit 8 Des: batas kewarasan sebelum alokasi
     s.rng_epoch.resize(lr); f.read(&s.rng_epoch[0], lr);
-    uint64_t no; f.read(reinterpret_cast<char*>(&no), 8);
+    uint64_t no = 0; f.read(reinterpret_cast<char*>(&no), 8);
+    if (!f || no == 0 || no > (1ULL << 32)) return false;
     s.opt.resize(no); f.read(reinterpret_cast<char*>(s.opt.data()), sizeof(double) * no);
     if (mg == "ALSFTST2") {
         uint64_t nb = 0; f.read(reinterpret_cast<char*>(&nb), 8);
@@ -224,7 +230,18 @@ int main(int argc, char** argv) {
 
     std::mt19937 rng(SEED);
     StateSft st;
+    std::cout << "versi exe: " << ALICE_VERSI << "\n";
     bool lanjut = muat_state(PATH_STATE, st);
+    // Audit 8 Des: JANGAN diam-diam mulai ulang dari ckpt_awal bila ada jejak run sebelumnya -- itu menimpa hasilnya.
+    //  - state ada tapi tak terbaca (rusak/terpotong) -> berhenti;
+    //  - state tak ada tapi _terakhir.bin / state.tmp ada -> run sebelumnya kehilangan state -> berhenti.
+    // Mulai ulang yang disengaja: pindahkan/hapus berkas-berkas itu dulu.
+    if (!lanjut && (berkas_ada(PATH_STATE) || berkas_ada(PATH_STATE + ".tmp") || berkas_ada(PATH_TERAKHIR))) {
+        std::cerr << "!! ada jejak run sebelumnya (" << PATH_STATE << " tak terbaca, atau .tmp / " << PATH_TERAKHIR
+                  << " tanpa state). Menolak mulai ulang diam-diam. Pulihkan state (mis. ganti nama .tmp) atau pindahkan "
+                     "berkas-berkas itu bila memang ingin mulai dari awal.\n";
+        return 1;
+    }
     ModelConfig cfg{};
     ModelTransformer model_cpu;
     const std::string sumber = lanjut ? PATH_TERAKHIR : AWAL;
@@ -267,6 +284,7 @@ int main(int argc, char** argv) {
 
     if (lanjut) {
         if (!gpu_unggah_state_optimizer(m, st.opt)) { std::cerr << "state optimizer tak cocok ukurannya\n"; return 1; }
+        std::cout << std::fixed;   // audit 8 Des: cabang non-lanjut memasang ini lewat cetak val epoch 0; dulu log resume kehilangan desimal
         std::cout << "LANJUT dari state: epoch " << st.epoch << " langkah " << st.langkah_epoch << "/" << langkah_per_epoch
                   << " (global " << st.langkah_global << ")\n" << std::flush;
     } else {

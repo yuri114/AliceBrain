@@ -40,6 +40,7 @@
 #include <cstring>
 #include <functional>
 #include "gpu_transformer.cuh"
+#include "gpu_berkas.cuh"
 #include "../tokenizer/bpe.hpp"
 #include "../generate_util.hpp"
 
@@ -306,13 +307,13 @@ void simpan_cache_token(const std::string& sumber, unsigned long long ukuran_sum
                        static_cast<std::streamsize>(n * sizeof(bpe::TokenId)));
         if (!f) return;
     }
-    std::remove(akhir.c_str());
-    std::rename(sementara.c_str(), akhir.c_str());
+    ganti_atomik(sementara, akhir);   // audit 8 Des: dulu remove+rename (ada celah berkas hilang)
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
+    std::cout << "versi exe: " << ALICE_VERSI << "\n";
     std::mt19937 rng = (argc >= 2) ? std::mt19937(static_cast<unsigned int>(std::stoul(argv[1])))
                                      : std::mt19937(std::random_device{}());
     const std::string CHECKPOINT_PATH = (argc >= 3) ? argv[2] : "checkpoints/model.bin";
@@ -652,6 +653,14 @@ int main(int argc, char** argv) {
                        << " tapi vocab sekarang " << vocab_size << " -- gak cocok.\n";
             return 1;
         }
+        // Audit 8 Des: blok GPU dibuat dari argumen (D_MODEL/D_FF/SEQ_LEN), bobot dari checkpoint -> keduanya WAJIB sama.
+        // Dulu hanya vocab yang dicek; salah ketik d_model saat resume bisa memuat bobot ke bentuk yang salah.
+        if (cfg.d_model != D_MODEL || cfg.d_ff != D_FF || cfg.seq_len != SEQ_LEN || cfg.n_head != N_HEAD) {
+            std::cerr << "Checkpoint " << path_resume << " berbentuk d_model=" << cfg.d_model << " d_ff=" << cfg.d_ff
+                      << " seq_len=" << cfg.seq_len << " n_head=" << cfg.n_head << ", tapi argumen meminta d_model="
+                      << D_MODEL << " d_ff=" << D_FF << " seq_len=" << SEQ_LEN << " n_head=" << N_HEAD << " -- gak cocok.\n";
+            return 1;
+        }
         ronde_mulai = cfg.n_layer;
         std::cout << "Lanjutin dari checkpoint: " << path_resume << " (ronde " << ronde_mulai << ")\n";
     } else {
@@ -789,8 +798,7 @@ int main(int argc, char** argv) {
         bool ok = static_cast<bool>(f);
         f.close();
         if (!ok) { std::remove(PATH_TMP.c_str()); return; }   // gagal tulis -> jangan timpa yang lama
-        std::remove(PATH_STATE.c_str());
-        std::rename(PATH_TMP.c_str(), PATH_STATE.c_str());
+        ganti_atomik(PATH_TMP, PATH_STATE);   // audit 8 Des: dulu remove+rename -> celah state HILANG bila dibunuh
     };
     auto muat_state_latih = [&](StateLatih& s) -> bool {
         std::ifstream f(PATH_STATE, std::ios::binary);
@@ -1022,7 +1030,11 @@ int main(int argc, char** argv) {
         // Siklus BARU (bukan lanjutan resume) memulai cosine dari awal, jadi state
         // optimizer ikut direset -- pola "warm restart" yang standar.
         if (siklus > siklus_mulai) gpu_reset_optimizer_state(model_gpu);
-        int global_step = (lanjut_ronde_ini && siklus == siklus_mulai) ? state_masuk.global_step : 0;
+        // Audit 8 Des 2026: global_step lama HANYA dipakai bila melanjutkan di TENGAH siklus (= pulihkan_optimizer).
+        // Dulu dipakai juga saat lanjut tepat di BATAS siklus -> siklus baru memakai global_step akhir siklus lalu, lr
+        // cosine terkunci di minimum sepanjang siklus & koreksi bias Adam mati (langkah awal ~3x). Mengenai run
+        // prosa200 10 Sep (lanjut di "siklus 2/3, epoch 1/2") -> vonis "restart siklus gagal" TIDAK SAH.
+        int global_step = (lanjut_ronde_ini && siklus == siklus_mulai && pulihkan_optimizer) ? state_masuk.global_step : 0;
         const int epoch_mulai = (lanjut_ronde_ini && siklus == siklus_mulai) ? epoch_lanjut + 1 : 1;
         double val_terbaik_siklus = std::numeric_limits<double>::infinity();
         if (MAKS_SIKLUS > 1)

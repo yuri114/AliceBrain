@@ -30,6 +30,18 @@ SEED = 1310
 N_CALON = 8
 
 
+def _jalankan(cmd, keluaran):
+    """Audit 8 Des: hapus keluaran LAMA dulu, lalu cek kode keluar. Dulu kegagalan buat_sft/skor_sft_gpu tak dicek,
+    sehingga berkas .bin/_skor.txt sisa run sebelumnya (kode sama) bisa terbaca diam-diam."""
+    for k in keluaran:
+        if os.path.exists(k):
+            os.remove(k)
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if r.returncode != 0 or not all(os.path.exists(k) for k in keluaran):
+        sys.exit("GAGAL (kode %d): %s\n%s%s" % (r.returncode, " ".join(cmd), r.stdout[-2000:], r.stderr[-2000:]))
+    return r.stdout
+
+
 def siapkan(kode, path_calon, kunci_calon, kunci_pesan, ckpt):
     v = json.load(io.open(path_calon, encoding="utf-8"))
     pesan = v["pesan"][kunci_pesan] if isinstance(v["pesan"], dict) else v["pesan"]
@@ -50,8 +62,7 @@ def siapkan(kode, path_calon, kunci_calon, kunci_pesan, ckpt):
     io.open(tsv, "w", encoding="utf-8", newline="\n").write("\n".join(baris) + "\n")
     binf = tsv[:-4] + ".bin"
     daftar = tsv[:-4] + "_dilewati.txt"
-    keluar = subprocess.run(["./buat_sft.exe", tsv, "data/vocab_cerita.bpe", binf, daftar], capture_output=True,
-                            text=True, encoding="utf-8", errors="replace").stdout
+    keluar = _jalankan(["./buat_sft.exe", tsv, "data/vocab_cerita.bpe", binf, daftar], [binf, daftar])
     print(keluar.strip().splitlines()[-3:] if keluar.strip() else "(buat_sft tanpa keluaran)")
     # Pasangan >65 token DILEWATI buat_sft (tak muat jendela). Dulu = assert gagal (urutan skor akan bergeser);
     # sejak 13 Okt buat_sft menulis nomor barisnya, jadi pasangan itu dibuang dari `peta` dan urutan tetap selaras:
@@ -61,7 +72,7 @@ def siapkan(kode, path_calon, kunci_calon, kunci_pesan, ckpt):
         print("  dilewati (>65 token): %d pasangan -> dibuang dari perhitungan" % len(lewat))
     peta = [x for n, x in enumerate(peta) if n not in lewat]
     skor_path = tsv[:-4] + "_skor.txt"
-    print(subprocess.run(["./skor_sft_gpu.exe", ckpt, binf, skor_path], capture_output=True, text=True).stdout.strip())
+    print(_jalankan(["./skor_sft_gpu.exe", ckpt, binf, skor_path], [skor_path]).strip())
     nll = [float(l.split()[0]) for l in io.open(skor_path) if l.strip()]
     assert len(nll) == len(peta), (len(nll), len(peta))
     sendiri, lain = {}, {}
@@ -99,9 +110,9 @@ def _skor_pasangan(nama, baris, ckpt):
     tsv = os.path.join(DIR, nama + ".tsv")
     io.open(tsv, "w", encoding="utf-8", newline="\n").write("\n".join(baris) + "\n")
     binf, daftar, skor_path = tsv[:-4] + ".bin", tsv[:-4] + "_dilewati.txt", tsv[:-4] + "_skor.txt"
-    subprocess.run(["./buat_sft.exe", tsv, "data/vocab_cerita.bpe", binf, daftar], capture_output=True)
+    _jalankan(["./buat_sft.exe", tsv, "data/vocab_cerita.bpe", binf, daftar], [binf, daftar])
     lewat = {int(x) for x in io.open(daftar).read().split()}
-    print(subprocess.run(["./skor_sft_gpu.exe", ckpt, binf, skor_path], capture_output=True, text=True).stdout.strip())
+    print(_jalankan(["./skor_sft_gpu.exe", ckpt, binf, skor_path], [skor_path]).strip())
     nll = iter(float(l.split()[0]) for l in io.open(skor_path) if l.strip())
     out = [None if n in lewat else next(nll) for n in range(len(baris))]
     assert next(nll, None) is None

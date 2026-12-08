@@ -19,6 +19,7 @@
 #include <iomanip>
 #include <cstdint>
 #include "gpu_transformer.cuh"
+#include "gpu_berkas.cuh"
 
 struct Contoh { uint16_t lp; std::vector<int> tok; };
 
@@ -39,6 +40,7 @@ static std::vector<Contoh> baca_sft(const std::string& path) {
 }
 
 int main(int argc, char** argv) {
+    std::cerr << "versi exe: " << ALICE_VERSI << "\n";   // ke stderr: stdout skor bisa dibaca pemanggil
     if (argc != 4) { std::cerr << "pakai: skor_sft_gpu.exe <ckpt.bin> <pasangan.bin> <keluar.txt>\n"; return 1; }
     std::mt19937 rng(1337);
     ModelConfig cfg{};

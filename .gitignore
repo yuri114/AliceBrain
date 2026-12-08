@@ -57,6 +57,7 @@
 # --- resep training & build ---
 !/jalankan_*.ps1
 !/build_msvc.ps1
+!/build_gpu.ps1
 
 # --- persiapan data (script saja; folder dataset xpersona TIDAK) ---
 !/data_prep/
