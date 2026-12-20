@@ -58,6 +58,12 @@
 !/jalankan_*.ps1
 !/build_msvc.ps1
 !/build_gpu.ps1
+!/build_gpu.sh
+!/MIGRASI_LINUX.md
+# uji kesetaraan exe (audit 8 Des): skripnya saja, keluaran build_uji/out & exe TIDAK
+!/build_uji/
+/build_uji/*
+!/build_uji/*.sh
 
 # --- persiapan data (script saja; folder dataset xpersona TIDAK) ---
 !/data_prep/

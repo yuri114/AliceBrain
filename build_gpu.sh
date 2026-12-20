@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Versi Linux dari build_gpu.ps1: bangun exe produksi AliceBrain dengan cap versi (hash commit git) tertanam.
+# - GPU (nvcc): flag sama dgn build Windows (-O2 -std=c++17 -diag-suppress 221,177), minus `-Xcompiler /wd4819` (MSVC).
+# - CPU (g++): alat pipa uji (buat_sft, generate_konteks, generate_ringan); di Windows dibangun build_msvc.ps1
+#   (cl /std:c++17 /O2 /openmp) -> di sini g++ -O2 -std=c++17 -fopenmp.
+# Keluaran SENGAJA tetap bernama *.exe: Linux tak peduli ekstensi, dan puluhan skrip Python memanggil "./xxx.exe".
+# Pakai: bash build_gpu.sh [folder_keluar=.]
+# CATATAN: ditulis di Windows (9 & 21 Des 2026), BELUM pernah dijalankan di Linux -- uji dulu (lihat MIGRASI_LINUX.md).
+set -u
+cd "$(dirname "$0")"
+KELUAR="${1:-.}"
+HASH="$(git rev-parse --short HEAD)"
+if [ -n "$(git status --porcelain -- engine engine_gpu tokenizer generate_util.hpp buat_sft.cpp generate_konteks.cpp)" ]; then
+    HASH="$HASH-dirty"
+fi
+mkdir -p "$KELUAR"
+gagal=0
+bangun() {  # $1 = perintah compiler (tanpa -o), $2 = sumber, $3 = nama keluaran
+    local out="$KELUAR/$3"
+    rm -f "$out"
+    $1 -DALICE_VERSI="\"$HASH\"" "$2" -o "$out" 2>&1 | grep -i "error"
+    if [ -f "$out" ]; then echo "ok  $out  (versi $HASH)"; else echo "GAGAL: $out"; gagal=1; fi
+}
+NVCC="nvcc -O2 -std=c++17 -diag-suppress 221,177"
+GXX="g++ -O2 -std=c++17 -fopenmp"
+bangun "$NVCC" engine_gpu/train_gpu.cu          train_gpu_cepat.exe
+bangun "$NVCC" engine_gpu/latih_sft_gpu.cu      latih_sft_gpu.exe
+bangun "$NVCC" engine_gpu/skor_sft_gpu.cu       skor_sft_gpu.exe
+bangun "$NVCC" engine_gpu/skor_sft_gpu_batch.cu skor_sft_gpu_batch.exe
+bangun "$NVCC" engine_gpu/latih_dpo_gpu.cu      latih_dpo_gpu.exe
+bangun "$GXX"  buat_sft.cpp                     buat_sft.exe
+bangun "$GXX"  generate_konteks.cpp             generate_konteks.exe
+bangun "$GXX"  generate_ringan.cpp              generate_ringan.exe
+exit $gagal
