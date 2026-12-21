@@ -79,5 +79,21 @@ dengan folder exe Linux) 3-4 kali. Acuan Windows: val akhir rata 3,930, sd ~0,00
   itu masuk tokenizer (vocab_cerita dilatih dgn teks ber-CRLF), hasil token bisa berbeda -- cek sebelum membuat data baru.
 - Resep `jalankan_*.ps1` bisa dijalankan dgn PowerShell Linux (`pwsh`) setelah `.\x.exe` -> `./x.exe`, atau ditulis ulang
   dalam bash; cukup resep yang masih dipakai.
-- `buat_sft_konteks.exe` (dipakai jalur fakta/BM25 lama) TIDAK punya sumber di repo -- jalur itu tak bisa dibangun ulang.
+- `buat_sft_konteks.exe` (jalur fakta/BM25 lama) = `buat_sft` dgn opsi `128 konteks`: 10 berkas lama keluar identik per byte
+  (diuji 21 Des 2026). Panggilan di `uji_bicara_konteks.py` tinggal diarahkan ke `buat_sft.exe`.
 - Perbandingan A/B ketat: kedua lengan dilatih di OS yang sama (pembanding Windows yang ada: d464, L4 d356, d696).
+
+## 8. Hasil uji di Linux (21 Des 2026, versi 0a94ec9, CUDA 13.5 + g++ 16)
+
+- Build 8 exe lolos. `buat_sft`: 69 berkas identik per byte dgn Windows. `skor_sft_gpu`: beda maks 1,5e-5 (= derau antar-run Windows).
+- Pretraining kecil seed 1337: Linux 3,960 (sd 0,003; 4 run) lawan Windows 3,930 (sd 0,004; 8 run) -- BERBEDA, sebabnya
+  URUTAN DATA: std::shuffle libstdc++ lain dgn MSVC walau seed sama. Bobot awal memakai tarikan RNG yang sama.
+  Bukti: Linux + shuffle ala MSVC -> 3,923, latih 5,343/4,008 (rentang Windows 5,344-5,348/4,008-4,018; 1 run).
+  Seed lain di Linux: 3,951 / 3,953 / 3,944. Jadi sd 0,004 hanya mengukur seed yang SAMA; sebaran antar-urutan data ~0,014 (6 urutan), ~4x lebih besar.
+- SFT kecil: latih 1,9119 / val 1,9204 (Windows 1,9117 / 1,9184); sebaran antar-urutan belum diukur.
+- State .bin Windows TIDAK bisa dilanjutkan di Linux: teks RNG MSVC 624 angka, libstdc++ 625.
+- DIPERBAIKI: `engine_gpu/gpu_acak.cuh` (`acak_urutan`) dipakai train_gpu, latih_sft_gpu, latih_dpo_gpu -> urutan data sama di
+  Windows & Linux. SFT kecil: latih 1,9117; jarak bobot RMS ke model Windows 3,8e-7 (shuffle bawaan Linux 2,1e-3; perpindahan SFT 3,4e-3).
+  Pretraining kecil: 3,923 / 3,940 / 3,929, rata 3,930 = Windows 3,930. DPO memakai fungsi yang sama, belum diuji jalan.
+- Yang lupa tercantum di langkah 4: `HASIL_EKSPERIMEN.md` + skrip/log di akar dan sumber uji di engine*/tokenizer (579 berkas,
+  ~8 MB) tidak ada di git -> sudah disalin 21 Des 2026.

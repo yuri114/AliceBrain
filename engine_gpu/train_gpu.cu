@@ -41,6 +41,7 @@
 #include <functional>
 #include "gpu_transformer.cuh"
 #include "gpu_berkas.cuh"
+#include "gpu_acak.cuh"
 #include "../tokenizer/bpe.hpp"
 #include "../generate_util.hpp"
 
@@ -1072,7 +1073,7 @@ int main(int argc, char** argv) {
                 offset_epoch = static_cast<int>(rng() % static_cast<unsigned>(SEQ_LEN));
                 std::cout << "  (offset chunk epoch " << epoch << ": " << offset_epoch << ")" << std::endl;
             }
-            std::shuffle(urutan_chunk.begin(), urutan_chunk.end(), rng);
+            acak_urutan(urutan_chunk, rng);
 
             // Dipanggil tiap SIMPAN_TIAP_CHUNK chunk. Resume membaca bobot dari STATE (v4, atomik),
             // jadi _terakhir.bin di sini hanya salinan untuk alat lain. (Komentar lama di sini

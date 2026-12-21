@@ -45,6 +45,7 @@
 #include <cstdint>
 #include "gpu_transformer.cuh"
 #include "gpu_berkas.cuh"
+#include "gpu_acak.cuh"
 
 constexpr int WARMUP_STEPS = 100;
 constexpr double MAX_GRAD_NORM = 200.0;
@@ -304,7 +305,7 @@ int main(int argc, char** argv) {
         if (lanjut && ep == st.epoch) { std::istringstream ss(st.rng_epoch); ss >> rng; }
         else { std::ostringstream ss; ss << rng; st.rng_epoch = ss.str(); st.langkah_epoch = 0; st.loss_akum = 0; st.tok_akum = 0; }
         std::iota(urutan.begin(), urutan.end(), 0);
-        std::shuffle(urutan.begin(), urutan.end(), rng);
+        acak_urutan(urutan, rng);
         st.epoch = ep;
 
         for (int s = st.langkah_epoch; s < langkah_per_epoch; ++s) {

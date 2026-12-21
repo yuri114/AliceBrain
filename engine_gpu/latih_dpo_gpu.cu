@@ -135,7 +135,7 @@ int main(int argc, char** argv) {
     double terbaik = -1; int g = 0;
     for (int ep = 1; ep <= EPOCH; ++ep) {
         std::iota(urutan.begin(), urutan.end(), 0);
-        std::shuffle(urutan.begin(), urutan.end(), rng);
+        acak_urutan(urutan, rng);
         HasilDpo lat{0, 0, 0};
         for (int s = 0; s < per_epoch; ++s) {
             const size_t mulai = static_cast<size_t>(s) * B;
