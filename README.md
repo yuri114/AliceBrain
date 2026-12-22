@@ -35,16 +35,16 @@ Ukuran model (semua 4 head, d_ff = 4 × d_model, vocab 8.000):
 | d116 | 2 | 116 | 1.268.688 | selesai |
 | d232 | 2 | 232 | 3.175.264 | selesai |
 | d464 | 2 | 464 | 8.926.080 | selesai, juara sebelumnya (dengan DPO) |
-| L4 d356 | 4 | 356 | 8.975.640 | selesai, **loss terbaik**; dengan DPO **mengalahkan juara** (menunggu cek akhir) |
+| L4 d356 | 4 | 356 | 8.975.640 | selesai, **model terbaik** (dengan DPO) dan loss terbaik |
 | d696 | 2 | 696 | 17.260.448 | selesai |
 | L4 d520 | 4 | 520 | 17.200.240 | berikutnya |
 
 ## Progres
 
-- **Kandidat juara baru:** L4 d356 (9 juta parameter, 4 lapis) + DPO + MMI. Rantai DPO d464 diulang persis di L4
-  dengan pasangan berlabel yang sama, lalu diadu dengan juara lama di 300 pesan baru. Panel juri berpasangan
-  memilih **L4 41 : 22** (p = 0,023). Balasan layak **61,7%** lawan 58,0%, salah tangkap lebih sedikit, dan loss
-  kefasihan lebih baik. Vonis resmi menunggu cek manual 10 pasangan.
+- **Model terbaik:** L4 d356 (9 juta parameter, 4 lapis) + DPO + MMI. Rantai DPO d464 diulang persis di L4 dengan
+  pasangan berlabel yang sama, lalu diadu dengan juara lama di 300 pesan baru. Panel juri berpasangan memilih
+  **L4 41 : 22** (p = 0,023), dan cek manual tidak menemukan satu pun putusan yang berlawanan. Balasan layak
+  **61,7%** lawan 58,0%, salah tangkap lebih sedikit, dan loss kefasihan lebih baik.
 - **Juara sebelumnya:** d464 (8,9 juta parameter, 2 lapis), pretraining → SFT → DPO 3 putaran + MMI, sekitar 56%
   balasan layak di uji DPO terakhirnya.
 - **Yang terbukti menolong:** SFT khusus balasan, kapasitas model (d232 → d464), MMI, dan DPO
