@@ -121,15 +121,22 @@ def main():
     dialog = baca_dialog()
     makna = io.open(os.path.join(DATA, "benih_makna.tsv"), encoding="utf-8").read().splitlines()[1:]
     ragam = MODE == "ragam"
-    tahap5 = MODE in ("produksi5", "ragam")   # ragam: topik & situasi SAMA dgn tahap 5
+    tahap6 = MODE == "produksi6"   # 22 Des 2026: alur & opsi generator tahap 5 persis, topik tahap 6 baru
+    tahap5 = MODE in ("produksi5", "ragam", "produksi6")   # ragam: topik & situasi SAMA dgn tahap 5
     tahap4 = MODE == "produksi4"
     tahap3 = MODE == "produksi3"
-    tahap2 = MODE in ("produksi2", "produksi3", "produksi4", "produksi5", "ragam")   # tahap 3-5 memakai alur tahap 2
+    tahap2 = MODE in ("produksi2", "produksi3", "produksi4", "produksi5", "produksi6", "ragam")   # tahap 3-6 memakai alur tahap 2
     sumber_topik = (os.path.join(DATA, "topik_tahap4.txt") if tahap4 else
                     os.path.join(DATA, "topik_luas.txt") if tahap3 else
                     os.path.join(DATA, "topik_tambahan.txt") if tahap2 else os.path.join(DATA, "makna_claude", "topik.txt"))
     baca_topik = lambda f: [t.strip() for t in io.open(f, encoding="utf-8-sig").read().splitlines() if t.strip()]
-    if tahap5:
+    if tahap6:
+        # 843 topik BARU tahap 6 (bobot 2) + tahap 5 (1.142) + tahap 4 (1.575), bobot 1. Semua bebas tema uji v6 & v7;
+        # tahap 6 tersaring dari kembar/mirip (Jaccard >= 0,67) terhadap semua daftar topik lama.
+        topik_baru = baca_topik(os.path.join(DATA, "topik_tahap6.txt"))
+        topik = (topik_baru * 2 + baca_topik(os.path.join(DATA, "topik_tahap5.txt"))
+                 + baca_topik(os.path.join(DATA, "topik_tahap4.txt")))
+    elif tahap5:
         # 1.142 topik BARU (bobot 2) + 1.575 topik tahap 4 (bobot 1): keduanya sudah bebas tema uji v6 & v7.
         # topik_luas/tambahan/tahap-1 TIDAK dipakai ulang -- belum disaring dari tema v7 (olahraga, mancanegara).
         topik_baru = baca_topik(os.path.join(DATA, "topik_tahap5.txt"))
@@ -147,7 +154,7 @@ def main():
                    json.dumps(KATEGORI_SFT, ensure_ascii=False), json.dumps(topik_fakta, ensure_ascii=False)))
     gen_py = io.open(os.path.join(AKAR, "colab", "gen_colab.py"), encoding="utf-8").read()
 
-    produksi = MODE in ("produksi", "produksi2", "produksi3", "produksi4", "produksi5")
+    produksi = MODE in ("produksi", "produksi2", "produksi3", "produksi4", "produksi5", "produksi6")
     sft = MODE == "sft"
     fakta = MODE == "fakta"
     folder = "ragam" if ragam else "fakta" if fakta else "sft" if sft else ("produksi" if produksi else "pilot")
@@ -169,6 +176,15 @@ def main():
              "Produksi: 5 potongan x 2.000 panggilan (~20.000 pasangan per potongan) ke "
              "`MyDrive/alicebrain_colab/sft/`. Terputus? Jalankan ulang sel potongan itu -- melanjutkan.\n"
              if sft else
+             "# AliceBrain -- PRODUKSI TAHAP 6 korpus dialog: DATA UNIK untuk L4 d520 (Sahabat-AI)\n\n"
+             "k5 = 113,4 jt token = hanya 6,6 token/param untuk L4 d520 (17,2 jt). Resep tahap 5 PERSIS (generator, prompt, "
+             "situasi, kv-fp8, batch 1.024); yang baru hanya topik: %d topik BARU (data/topik_tahap6.txt, bobot 2) + topik "
+             "tahap 5 & 4 (bobot 1), semua tanpa tema uji v6 & v7. Runtime: **L4 GPU**. Sel 1-3 sekali per sesi; lalu "
+             "**satu sel potongan per kali** (potongan 61-%d, ~46 menit & ~4 CU per potongan). **Sesudah potongan 61, "
+             "BERHENTI** dan kirim isi `prod_p61_stat.json` + unduh `prod_p61_dialog.jsonl` -- dicek kecepatan & mutunya "
+             "sebelum lanjut. Berkas ke `MyDrive/alicebrain_colab/produksi/`. Terputus? Jalankan ulang sel potongan itu -- "
+             "melanjutkan.\n" % (len(topik_baru), 60 + N_POTONGAN6)
+             if tahap6 else
              "# AliceBrain -- PRODUKSI TAHAP 5 korpus dialog: DATA UNIK untuk d464 (Sahabat-AI)\n\n"
              "Uji v24: d464 (8,9 jt) di korpus k4 (7,9 token unik/param) memberi KEFASIHAN tapi belum NYAMBUNG -> "
              "tambah data unik (target ~20 token/param). Topik: %d topik BARU (data/topik_tahap5.txt, bobot 2) + topik "
@@ -294,20 +310,21 @@ def main():
     elif produksi:
         sel.append(sel_md("## 4. Potongan produksi (jalankan SATU per kali)\n"
                           "Tiap potongan: 10.000 percakapan, 256 permintaan paralel, benih berbeda per potongan.\n"))
-        rentang = (range(37, 37 + N_POTONGAN5) if tahap5 else range(28, 28 + N_POTONGAN4) if tahap4 else range(21, 21 + N_POTONGAN3) if tahap3 else range(11, 11 + N_POTONGAN2) if tahap2
+        rentang = (range(61, 61 + N_POTONGAN6) if tahap6 else range(37, 37 + N_POTONGAN5) if tahap5 else range(28, 28 + N_POTONGAN4) if tahap4 else range(21, 21 + N_POTONGAN3) if tahap3 else range(11, 11 + N_POTONGAN2) if tahap2
                    else range(1, N_POTONGAN + 1))
         opsi_gen = "--batch 1024 --kv-fp8 1 --mem 0.92" if tahap5 else "--batch 256"
         for i in rentang:
             sel.append(sel_md("### Potongan %d%s\n" % (i, " -- sesudah ini BERHENTI, kirim stat-nya"
-                                                       if i == (37 if tahap5 else 1) else "")
+                                                       if i == (61 if tahap6 else 37 if tahap5 else 1) else "")
                               + ("Kalau gagal saat memuat model dengan pesan soal `kv_cache_dtype`/fp8/FlashInfer: "
                                  "ubah `--kv-fp8 1` jadi `--kv-fp8 0` di sel ini dan jalankan ulang.\n"
-                                 if tahap5 and i == 37 else "")))
+                                 if tahap5 and i == (61 if tahap6 else 37) else "")))
             sel.append(sel_kode("%%cd /content\n!python gen_colab.py --model %s --nama prod_p%02d --keluar \"$KELUAR\" "
                                 "--n-dialog 10000 --n-makna 0 --seed %d %s\n"
                                 "!cat \"$KELUAR\"/prod_p%02d_stat.json\n" % (MODEL_PRODUKSI, i, 100 + i, opsi_gen, i)))
         sel.append(sel_md("## 5. Unduh\nUnduh berkas `prod_p*_dialog.jsonl` dari `MyDrive/alicebrain_colab/produksi/` "
-                          "ke `D:\\Project Pribadi\\AliceBrain\\data\\colab_produksi\\`.\n"))
+                          + ("ke `~/Projects/AliceBrain/data/colab_produksi/` (Linux).\n" if tahap6 else
+                             "ke `D:\\Project Pribadi\\AliceBrain\\data\\colab_produksi\\`.\n")))
         sel.append(sel_kode("!ls -la \"$KELUAR\"\n!wc -l \"$KELUAR\"/*_dialog.jsonl\n"))
     else:
         sel.append(sel_md("## 4. Jalankan tiap model (satu sel per model)\n"
@@ -323,6 +340,7 @@ def main():
                                      "kernelspec": {"name": "python3", "display_name": "Python 3"}},
           "nbformat": 4, "nbformat_minor": 0}
     keluar = (KELUAR.replace("pilot", "ragam") if ragam else KELUAR.replace("pilot", "fakta") if fakta else KELUAR.replace("pilot", "sft") if sft
+              else KELUAR.replace("pilot", "produksi6") if tahap6
               else KELUAR.replace("pilot", "produksi5") if tahap5
               else KELUAR.replace("pilot", "produksi4") if tahap4
               else KELUAR.replace("pilot", "produksi3") if tahap3
@@ -340,6 +358,7 @@ N_POTONGAN2 = 10      # produksi tahap 2: potongan 11-20
 N_POTONGAN3 = 7       # produksi tahap 3 (cakupan luas): potongan 21-27, ~41 CU dari ~48 sisa
 N_POTONGAN4 = 9       # produksi tahap 4 (data unik d232): potongan 28-36, ~52 CU dari 60 sisa
 N_POTONGAN5 = 24      # produksi tahap 5 (data unik d464): potongan 37-60; jalankan sebanyak CU cukup
+N_POTONGAN6 = 70      # produksi tahap 6 (data unik L4 d520, 22 Des 2026): potongan 61-130; ~23 dulu (CU yg akan hangus)
 # Pilot ragam (19 Nov 2026): generator dari keluarga model dasar BERBEDA + kerangka prompt baru, lawan kontrol Sahabat-AI
 # (resep produksi tahap 5 persis). Sahabat-AI Llama3 terverifikasi di HF; Gemma 3 & Qwen3 dari ingatan + pencarian.
 LENGAN_RAGAM = [
@@ -365,5 +384,5 @@ MODE = "pilot"
 if __name__ == "__main__":
     import sys
     MODE = sys.argv[1] if len(sys.argv) > 1 else "pilot"
-    assert MODE in ("pilot", "produksi", "produksi2", "produksi3", "produksi4", "produksi5", "sft", "fakta", "ragam"), MODE
+    assert MODE in ("pilot", "produksi", "produksi2", "produksi3", "produksi4", "produksi5", "produksi6", "sft", "fakta", "ragam"), MODE
     main()
