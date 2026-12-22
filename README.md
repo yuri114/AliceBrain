@@ -18,23 +18,26 @@ Tujuan tahap sekarang: **bisa bercakap-cakap dengan wajar di domain obrolan seha
 
 | Komponen | Isi |
 |---|---|
-| Arsitektur | Transformer decoder Pre-LN, 2 lapis, 4 head, weight tying, konteks 64 token |
+| Arsitektur | Transformer decoder Pre-LN, 2 atau 4 lapis, 4 head, weight tying, konteks 64 token |
 | Tokenizer | BPE byte-level, 8.000 token (`tokenizer/`) |
 | Engine CPU | autograd tensor + OpenMP, format checkpoint (`engine/`) |
-| Engine GPU | CUDA full-residency, matmul df64 (presisi ~double di unit FP32), batching paralel (`engine_gpu/`) |
+| Engine GPU | CUDA full-residency, matmul df64 (presisi ~double di unit FP32), batching paralel, proyeksi Q/K/V digabung (`engine_gpu/`) |
+| Platform | Linux (utama) dan Windows; urutan data latih sama persis di keduanya |
 | Optimizer | AdamW + cosine decay, warmup, gradient clipping |
 | Tahap latih | pretraining → SFT (loss hanya balasan) → DPO iteratif |
 | Pemilihan balasan | kolam 8 calon (nucleus) + MMI (`pilih_mmi.py`) |
 | Korpus | ~113 juta token dialog sintetis berbahasa Indonesia |
 
-Ukuran model yang sudah dilatih (semua 2 lapis, 4 head, d_ff = 4 × d_model, vocab 8.000):
+Ukuran model (semua 4 head, d_ff = 4 × d_model, vocab 8.000):
 
-| Model | d_model | Parameter | Status |
-|---|---|---|---|
-| d116 | 116 | 1.268.688 | selesai |
-| d232 | 232 | 3.175.264 | selesai |
-| d464 | 464 | 8.926.080 | selesai, **model terbaik** |
-| d696 | 696 | 17.260.448 | sedang dilatih |
+| Model | Lapis | d_model | Parameter | Status |
+|---|---|---|---|---|
+| d116 | 2 | 116 | 1.268.688 | selesai |
+| d232 | 2 | 232 | 3.175.264 | selesai |
+| d464 | 2 | 464 | 8.926.080 | selesai, **model terbaik** (dengan DPO) |
+| L4 d356 | 4 | 356 | 8.975.640 | selesai |
+| d696 | 2 | 696 | 17.260.448 | selesai |
+| L4 d520 | 4 | 520 | 17.200.240 | berikutnya |
 
 ## Progres
 
@@ -42,8 +45,14 @@ Ukuran model yang sudah dilatih (semua 2 lapis, 4 head, d_ff = 4 × d_model, voc
   Sekitar **56%** balasan dinilai layak (masuk akal dan spesifik) oleh panel juri berpasangan.
 - **Yang terbukti menolong:** SFT khusus balasan, kapasitas model (d232 → d464), MMI, dan DPO
   sampai putaran 3. DPO putaran 4 sudah jenuh.
-- **Sedang berjalan:** d696 (17,3 juta parameter) untuk menguji apakah kapasitas masih menjadi
-  tuas. Run pertama gagal karena attention jenuh akibat inisialisasi; diulang dengan init fan-in.
+- **Kapasitas dan kedalaman:** d696 (17,3 juta parameter, 2 lapis) dan L4 d356 (9 juta parameter, 4 lapis)
+  sama-sama menurunkan loss sekitar 0,07 di set uji bersih, tapi uji bicaranya masih seri dengan d464. 4 lapis
+  dengan separuh parameter mengalahkan d696 di loss, jadi kedalaman adalah cara termurah menurunkan loss.
+- **Sedang berjalan:** optimasi engine GPU. Matmul FP32 dan penggabungan proyeksi Q/K/V memberi 2,0–2,4×
+  lebih cepat. Galat gradien per langkahnya sekitar 1e-6, tapi masih divalidasi dengan run penuh 9 juta
+  parameter terhadap hasil lama sebelum dipakai di produksi.
+- **Berikutnya:** L4 d520 (17,2 juta parameter, 4 lapis). Jarak loss-nya terhadap d464 diperkirakan cukup besar
+  untuk terlihat di uji bicara, dan korpus dialog tahap 6 sedang dibuat untuk ukuran ini.
 - **Batas yang diketahui:** pemilih dalam kolam mentok di AUC ~0,6. Hambatan utamanya ada pada
   pemahaman model, bukan pada cara memilih balasan.
 
@@ -58,10 +67,11 @@ Ukuran model yang sudah dilatih (semua 2 lapis, 4 head, d_ff = 4 × d_model, voc
 
 ## Build
 
-Butuh CUDA Toolkit + MSVC (host compiler `nvcc` di Windows). Jalankan dari root repo:
+Butuh CUDA Toolkit dan compiler C++17. Jalankan dari root repo:
 
 ```
-powershell -ExecutionPolicy Bypass -File build_gpu.ps1
+bash build_gpu.sh                                          # Linux (nvcc + g++)
+powershell -ExecutionPolicy Bypass -File build_gpu.ps1     # Windows (nvcc + MSVC)
 ```
 
 Skrip ini membangun `train_gpu_cepat.exe` (pretraining), `latih_sft_gpu.exe` (SFT), `latih_dpo_gpu.exe` (DPO), dan
@@ -69,4 +79,11 @@ Skrip ini membangun `train_gpu_cepat.exe` (pretraining), `latih_sft_gpu.exe` (SF
 dicetak di baris pertama log (`versi exe: <hash>`, akhiran `-dirty` bila ada perubahan yang belum di-commit), jadi setiap
 hasil bisa dilacak ke kode persisnya.
 
-Resep tiap run ada di `jalankan_*.ps1`. Data dan checkpoint tidak disertakan di repo ini.
+Versi Linux juga membangun alat CPU untuk pipa uji (`buat_sft`, `generate_konteks`, `generate_ringan`). Nama keluaran
+tetap `*.exe` di kedua sistem supaya skrip Python tidak perlu diubah.
+
+Sakelar build eksperimental `-DGK_MM_F32 -DGK_KEPALA_F32` mengganti matmul df64 dengan FP32 biasa (sekitar 2× lebih
+cepat). Sakelar ini belum dipakai produksi sampai validasi run penuhnya selesai.
+
+Resep run ada di `jalankan_*.sh` (Linux) dan `jalankan_*.ps1` (Windows). Uji kesetaraan antar-sistem ada di `build_uji/`,
+dan langkah pindah ke Linux di `MIGRASI_LINUX.md`. Data dan checkpoint tidak disertakan di repo ini.

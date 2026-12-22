@@ -21,6 +21,9 @@
 !/engine_gpu/latih_*_gpu.cu
 !/engine_gpu/skor_sft_gpu.cu
 !/engine_gpu/skor_sft_gpu_batch.cu
+# alat ukur optimasi engine (22 Des 2026): waktu per langkah & galat gradien antar-build
+!/engine_gpu/bench_langkah.cu
+!/engine_gpu/uji_presisi.cu
 
 # --- tokenizer BPE ---
 !/tokenizer/
@@ -56,6 +59,7 @@
 
 # --- resep training & build ---
 !/jalankan_*.ps1
+!/jalankan_*.sh
 !/build_msvc.ps1
 !/build_gpu.ps1
 !/build_gpu.sh
