@@ -24,6 +24,7 @@
 # alat ukur optimasi engine (22 Des 2026): waktu per langkah & galat gradien antar-build
 !/engine_gpu/bench_langkah.cu
 !/engine_gpu/uji_presisi.cu
+!/engine_gpu/uji_mm.cu
 
 # --- tokenizer BPE ---
 !/tokenizer/

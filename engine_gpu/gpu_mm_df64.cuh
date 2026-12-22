@@ -126,6 +126,9 @@ inline double* gk_ruang_parsial(size_t n_double) {
     }
     return buf;
 }
+#if defined(GK_MM_F32) && defined(GK_MM_V2)
+#include "gpu_mm_f32.cuh"   // kernel FP32 v2 (ubin besar + double buffering), 22 Des 2026
+#endif
 inline void gpu_mm_df64(const float* a, int sa_i, int sa_q, long long strideA,
                         const float* b, int sb_q, int sb_j, long long strideB,
                         float* c, long long strideC, int m, int n, int K, int batch, bool akumulasi,
@@ -133,6 +136,13 @@ inline void gpu_mm_df64(const float* a, int sa_i, int sa_q, long long strideA,
 #ifdef GK_PROFIL
     GK_JAM("mm " + std::to_string(m) + "x" + std::to_string(n) + " K" + std::to_string(K) + " z" + std::to_string(batch)
            + (sa_q == 1 ? " A" : " At") + (sb_j == 1 ? " B" : " Bt") + (segL > 0 ? " seg" : ""));
+#endif
+#if defined(GK_MM_F32) && defined(GK_MM_V2)
+    {
+        const int k = gk_pilih_konfig(m, n, K, batch);
+        if (k > 0) { gpu_mm_f32_v2(k, a, sa_i, sa_q, strideA, b, sb_q, sb_j, strideB, c, strideC, m, n, K, batch, akumulasi,
+                                   segL, segA, segB); return; }
+    }
 #endif
     dim3 block(GK_TS, GK_TS);
     const int SASARAN = 120;   // ~4 blok per SM di 30 SM
