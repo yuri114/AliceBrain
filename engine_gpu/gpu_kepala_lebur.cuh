@@ -105,6 +105,7 @@ __global__ void gk_tambah_bias_baris(float* c, const float* bias, int m, int n) 
 // Proyeksi tied + bias dalam satu kernel (jalur df64). Dengan -DGK_TIED_DOUBLE: kernel lama + add.
 inline void gpu_matmul_tied_forward_bias(const double* x, const double* emb, const float* bias,
                                          float* c, int m, int k, int n) {
+    GK_JAM("kepala fwd");
 #if defined(GK_NAIF) || defined(GK_TIED_DOUBLE)
     gpu_matmul_tied_forward(x, emb, c, m, k, n);
     gk_tambah_bias_baris<<<gk_grid1d(m * n, 256), 256>>>(c, bias, m, n);

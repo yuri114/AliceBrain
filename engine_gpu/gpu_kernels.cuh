@@ -17,6 +17,33 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
+// GK_PROFIL (22 Des 2026, HANYA build ukur): catat waktu GPU per jenis panggilan (event + sinkronisasi), cetak saat keluar.
+#ifdef GK_PROFIL
+#include <map>
+#include <string>
+#include <vector>
+#include <algorithm>
+struct GkProfil {
+    std::map<std::string, double> ms; std::map<std::string, long> n;
+    ~GkProfil() {
+        std::vector<std::pair<double, std::string>> v; double tot = 0;
+        for (auto& x : ms) { v.push_back({x.second, x.first}); tot += x.second; }
+        std::sort(v.rbegin(), v.rend());
+        std::printf("== GK_PROFIL (total terukur %.1f ms)\n", tot);
+        for (auto& x : v) std::printf("  %8.1f ms %5.1f%%  x%-6ld %s\n", x.first, 100 * x.first / tot, n[x.second], x.second.c_str());
+    }
+};
+inline GkProfil& gk_profil() { static GkProfil p; return p; }
+struct GkJam {
+    std::string k; cudaEvent_t a, b;
+    explicit GkJam(std::string kk) : k(std::move(kk)) { cudaEventCreate(&a); cudaEventCreate(&b); cudaEventRecord(a); }
+    ~GkJam() { cudaEventRecord(b); cudaEventSynchronize(b); float t; cudaEventElapsedTime(&t, a, b);
+               gk_profil().ms[k] += t; gk_profil().n[k]++; cudaEventDestroy(a); cudaEventDestroy(b); }
+};
+#define GK_JAM(nama) GkJam gk_jam_(nama)
+#else
+#define GK_JAM(nama)
+#endif
 
 #define CUDA_CHECK(panggilan) do { \
     cudaError_t err = (panggilan); \
@@ -1154,6 +1181,11 @@ __device__ __forceinline__ void df_pecah(double d, float& hi, float& lo) {
 }
 // (s_hi, s_lo) += a*b dengan a=(ah,al), b=(bh,bl). s_lo mengumpulkan galat tanpa renormalisasi
 // tiap langkah; renormalisasi di akhir. Galat relatif ~2^-44 untuk k ~ 100-1000 suku.
+#ifdef GK_KEPALA_F32
+// UJI 22 Des 2026: kepala keluaran dgn akumulator & operand FP32 biasa (bagian lo diabaikan).
+__device__ __forceinline__ void df_fma(float ah, float, float bh, float, float& s_hi, float&) { s_hi = fmaf(ah, bh, s_hi); }
+__device__ __forceinline__ void df_fma_bf(float ah, float, float b, float& s_hi, float&) { s_hi = fmaf(ah, b, s_hi); }
+#else
 __device__ __forceinline__ void df_fma(float ah, float al, float bh, float bl, float& s_hi, float& s_lo) {
     float p = ah * bh;
     float e = fmaf(ah, bh, -p);          // galat eksak perkalian hi*hi
@@ -1176,6 +1208,7 @@ __device__ __forceinline__ void df_fma_bf(float ah, float al, float b, float& s_
     s_hi = t;
     s_lo += te + e;
 }
+#endif
 
 // ---- versi 3: REGISTER BLOCKING. Blok 16x16 thread menghitung ubin 64x64; tiap thread 4x4
 // keluaran dengan langkah 16 (baris = basis + ty + 16r, kolom = basis + tx + 16c) supaya baca
@@ -1310,6 +1343,7 @@ inline void gpu_matmul_tied_forward(const double* x, const double* emb, float* c
 inline void gpu_matmul_tied_backward(const double* x, const double* emb, const float* dc,
                                       double* dx, double* demb, double* dx_parsial,
                                       int m, int k, int n) {
+    GK_JAM("kepala bwd (dx+demb)");
     dim3 block(16, 16);
 #if defined(GK_NAIF) || defined(GK_TIED_DOUBLE)
     dim3 grid_dx = gk_grid2d(m, k, block);

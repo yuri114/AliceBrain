@@ -29,11 +29,20 @@ __device__ __forceinline__ void df_fma_ff(float a, float b, float& s_hi, float& 
     s_lo += te + e;
 }
 
+// K BERSEGMEN (22 Des 2026, gabung Q/K/V): bila segL > 0, indeks reduksi q dibaca sebagai (segmen s = q / segL,
+// p = q % segL) dan alamat operand = s*seg + p*stride_q (bukan q*stride_q). Dipakai utk dX = sum_head dC_h W_h^T
+// dalam SATU matmul (K = jumlah segmen x segL). segL = 0 -> perilaku lama persis.
+__device__ __forceinline__ long long gk_off_q(int q, int s_q, int segL, long long seg) {
+    if (segL <= 0) return (long long)q * s_q;
+    const int s = q / segL;
+    return (long long)s * seg + (long long)(q - s * segL) * s_q;
+}
 template <int RBK>
 __global__ void gk_mm_df64(const float* __restrict__ a, int sa_i, int sa_q, long long strideA,
                            const float* __restrict__ b, int sb_q, int sb_j, long long strideB,
                            float* __restrict__ c, double* __restrict__ parsial, long long strideC,
-                           int m, int n, int K, int S, bool akumulasi) {
+                           int m, int n, int K, int S, bool akumulasi,
+                           int segL, long long segA, long long segB) {
     constexpr int UBK = GK_TS * RBK;
     __shared__ float As[GK_TS][UBK + 1];   // [q][i]
     __shared__ float Bs[GK_TS][UBK + 1];   // [q][j]
@@ -55,9 +64,9 @@ __global__ void gk_mm_df64(const float* __restrict__ a, int sa_i, int sa_q, long
         for (int t = tid; t < UBK * GK_TS; t += GK_TS * GK_TS) {
             int r, q;
             if (sa_q == 1) { r = t / GK_TS; q = t % GK_TS; } else { q = t / UBK; r = t % UBK; }
-            As[q][r] = (ib + r < m && q0 + q < q_akhir) ? A[(size_t)(ib + r) * sa_i + (size_t)(q0 + q) * sa_q] : 0.f;
+            As[q][r] = (ib + r < m && q0 + q < q_akhir) ? A[(size_t)(ib + r) * sa_i + gk_off_q(q0 + q, sa_q, segL, segA)] : 0.f;
             if (sb_j == 1) { q = t / UBK; r = t % UBK; } else { r = t / GK_TS; q = t % GK_TS; }
-            Bs[q][r] = (jb + r < n && q0 + q < q_akhir) ? B[(size_t)(q0 + q) * sb_q + (size_t)(jb + r) * sb_j] : 0.f;
+            Bs[q][r] = (jb + r < n && q0 + q < q_akhir) ? B[gk_off_q(q0 + q, sb_q, segL, segB) + (size_t)(jb + r) * sb_j] : 0.f;
         }
         __syncthreads();
         #pragma unroll
@@ -68,7 +77,12 @@ __global__ void gk_mm_df64(const float* __restrict__ a, int sa_i, int sa_q, long
             #pragma unroll
             for (int r = 0; r < RBK; ++r)
                 #pragma unroll
+#ifdef GK_MM_F32
+                // UJI 22 Des 2026: akumulator FP32 biasa (satu FMA). Kepala keluaran (gpu_kepala_lebur.cuh) TIDAK ikut.
+                for (int t = 0; t < RBK; ++t) sh[r][t] = fmaf(av[r], bv[t], sh[r][t]);
+#else
                 for (int t = 0; t < RBK; ++t) df_fma_ff(av[r], bv[t], sh[r][t], sl[r][t]);
+#endif
         }
         __syncthreads();
     }
@@ -114,7 +128,12 @@ inline double* gk_ruang_parsial(size_t n_double) {
 }
 inline void gpu_mm_df64(const float* a, int sa_i, int sa_q, long long strideA,
                         const float* b, int sb_q, int sb_j, long long strideB,
-                        float* c, long long strideC, int m, int n, int K, int batch, bool akumulasi) {
+                        float* c, long long strideC, int m, int n, int K, int batch, bool akumulasi,
+                        int segL = 0, long long segA = 0, long long segB = 0) {
+#ifdef GK_PROFIL
+    GK_JAM("mm " + std::to_string(m) + "x" + std::to_string(n) + " K" + std::to_string(K) + " z" + std::to_string(batch)
+           + (sa_q == 1 ? " A" : " At") + (sb_j == 1 ? " B" : " Bt") + (segL > 0 ? " seg" : ""));
+#endif
     dim3 block(GK_TS, GK_TS);
     const int SASARAN = 120;   // ~4 blok per SM di 30 SM
     const long long ubin4 = (long long)((m + 63) / 64) * ((n + 63) / 64) * batch;
@@ -130,8 +149,8 @@ inline void gpu_mm_df64(const float* a, int sa_i, int sa_q, long long strideA,
     }
     double* parsial = (S > 1) ? gk_ruang_parsial((size_t)S * m * n * batch) : nullptr;
     dim3 grid((n + ub - 1) / ub, (m + ub - 1) / ub, batch * S);
-    if (pakai4) gk_mm_df64<GK_RB><<<grid, block>>>(a, sa_i, sa_q, strideA, b, sb_q, sb_j, strideB, c, parsial, strideC, m, n, K, S, akumulasi);
-    else        gk_mm_df64<1><<<grid, block>>>(a, sa_i, sa_q, strideA, b, sb_q, sb_j, strideB, c, parsial, strideC, m, n, K, S, akumulasi);
+    if (pakai4) gk_mm_df64<GK_RB><<<grid, block>>>(a, sa_i, sa_q, strideA, b, sb_q, sb_j, strideB, c, parsial, strideC, m, n, K, S, akumulasi, segL, segA, segB);
+    else        gk_mm_df64<1><<<grid, block>>>(a, sa_i, sa_q, strideA, b, sb_q, sb_j, strideB, c, parsial, strideC, m, n, K, S, akumulasi, segL, segA, segB);
     if (S > 1) {
         long long total = (long long)m * n * batch;
         gk_mm_reduksi_parsial<<<(unsigned)((total + 255) / 256), 256>>>(parsial, c, strideC, m, n, S, batch, akumulasi);
