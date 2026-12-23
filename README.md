@@ -21,7 +21,7 @@ Tujuan tahap sekarang: **bisa bercakap-cakap dengan wajar di domain obrolan seha
 | Arsitektur | Transformer decoder Pre-LN, 2 atau 4 lapis, 4 head, weight tying, konteks 64 token |
 | Tokenizer | BPE byte-level, 8.000 token (`tokenizer/`) |
 | Engine CPU | autograd tensor + OpenMP, format checkpoint (`engine/`) |
-| Engine GPU | CUDA full-residency, matmul df64 (presisi ~double di unit FP32), batching paralel, proyeksi Q/K/V digabung (`engine_gpu/`) |
+| Engine GPU | CUDA full-residency, matmul FP32 (bobot induk dan state optimizer masih double), batching paralel, proyeksi Q/K/V digabung (`engine_gpu/`) |
 | Platform | Linux (utama) dan Windows; urutan data latih sama persis di keduanya |
 | Optimizer | AdamW + cosine decay, warmup, gradient clipping |
 | Tahap latih | pretraining → SFT (loss hanya balasan) → DPO iteratif |
@@ -53,10 +53,9 @@ Ukuran model (semua 4 head, d_ff = 4 × d_model, vocab 8.000):
   sama-sama menurunkan loss sekitar 0,07 di set uji bersih. Sebelum DPO, uji bicaranya masih seri dengan d464.
   4 lapis dengan separuh parameter mengalahkan d696 di loss, jadi kedalaman adalah cara termurah menurunkan loss,
   dan sesudah DPO keunggulan L4 itu akhirnya terlihat di uji bicara.
-- **Sedang berjalan:** optimasi engine GPU, dengan dua sasaran yang setara: **lebih cepat** dan **lebih hemat
-  memori**. Matmul FP32 dan penggabungan proyeksi Q/K/V sudah memberi 2,0–2,4× lebih cepat. Validasi run penuh
-  9 juta parameter terhadap hasil lama: val keempat epoch pretraining berada dalam ±0,003 dari acuan; SFT dan
-  set kontrol sedang berjalan.
+- **Engine FP32 jadi produksi (23 Des 2026):** matmul FP32 dan penggabungan proyeksi Q/K/V, 2,0–2,5× lebih cepat
+  dari engine df64. Lolos validasi run penuh 9 juta parameter terhadap hasil lama: val keempat epoch pretraining,
+  val SFT, dan set kontrol semuanya berada dalam ±0,003 dari acuan (batasnya ±0,010).
 - **Berikutnya:** [peta jalan optimasi](#peta-jalan-optimasi) di skala 9 juta parameter. Model baru diperbesar
   (L4 d520, 17,2 juta parameter) sesudah optimasi ini tuntas.
 - **Batas yang diketahui:** pemilih dalam kolam mentok di AUC ~0,6. Hambatan utamanya ada pada
@@ -72,12 +71,18 @@ state optimizer masih double. Checkpoint 72 MB.
 
 | Urutan | Langkah | Sasaran |
 |---|---|---|
-| 1 | Tutup validasi engine FP32 (SFT + set kontrol) | engine cepat jadi produksi |
+| 1 | ~~Validasi engine FP32~~ **selesai, setara** | engine cepat jadi produksi |
 | 2 | Kernel matmul baru, kepala keluaran membaca float, Adam satu kernel, sinkronisasi CPU–GPU dikurangi, bobot induk dan state optimizer float, aliran residual float (satu run validasi) | ~1,5–2× lebih cepat; memori training 32 → 16–20 byte per parameter |
 | 3 | Kuantisasi per matriks berdasarkan sensitivitas; embedding token sering presisi tinggi, token langka 4-bit (tanpa training) | checkpoint 72 MB → ~5–9 MB |
 | 4 | Tensor core TF32, presisi dipilih per bagian (run tersendiri) | matmul ~1,5–2× lagi |
 | 5 | Batch lebih besar (run tersendiri + uji bicara) | langkah lebih sedikit |
 | 6 | Nanti, saat model besar: BF16, Adam 8-bit, gradient checkpointing | memori 2–4× lagi |
+
+Kemajuan langkah 2: kernel matmul baru sudah lolos uji ketepatan (galat ≤ 1,6e-6) dan memangkas waktu per langkah
+53 → 44 ms (1,21×). Profil sesudahnya: kepala keluaran 31% waktu, matmul blok ~57%, atensi ~10%, Adam ~12%.
+Penyimpanan float untuk bobot induk, state optimizer, embedding, dan aliran residual (sakelar `-DGK_SIMPAN_F32`) juga
+sudah ditulis: VRAM training turun 1.026 → 716 MiB (−30%) dengan loss uji kecil yang sama (val 3,925 di kedua mode). Format
+checkpoint tidak berubah. Keduanya belum dipakai produksi sampai seluruh paket langkah 2 lolos validasi.
 
 Catatan: menurunkan presisi pernah kalah di model 1,1 juta parameter (Agustus 2026). Validasi sekarang di 9 juta
 parameter sejauh ini setara, tapi langkah yang menyentuh bobot induk dan embedding tetap diawasi paling ketat.
@@ -108,8 +113,8 @@ hasil bisa dilacak ke kode persisnya.
 Versi Linux juga membangun alat CPU untuk pipa uji (`buat_sft`, `generate_konteks`, `generate_ringan`). Nama keluaran
 tetap `*.exe` di kedua sistem supaya skrip Python tidak perlu diubah.
 
-Sakelar build eksperimental `-DGK_MM_F32 -DGK_KEPALA_F32` mengganti matmul df64 dengan FP32 biasa (sekitar 2× lebih
-cepat). Sakelar ini belum dipakai produksi sampai validasi run penuhnya selesai.
+Build produksi memakai sakelar `-DGK_MM_F32 -DGK_KEPALA_F32` (matmul FP32, sekitar 2× lebih cepat dari df64), dan cap
+versinya berakhiran `-f32`. Engine df64 lama masih bisa dibangun dengan `PRESISI=df64 bash build_gpu.sh`.
 
 Resep run ada di `jalankan_*.sh` (Linux) dan `jalankan_*.ps1` (Windows). Uji kesetaraan antar-sistem ada di `build_uji/`,
 dan langkah pindah ke Linux di `MIGRASI_LINUX.md`. Data dan checkpoint tidak disertakan di repo ini.

@@ -68,6 +68,39 @@ struct GkJam {
 //
 // Tanpa default, ketidakcocokan semacam ini jadi kesalahan kompilasi, bukan
 // kesalahan diam-diam yang cuma muncul kalau salah satu dimensi melewati 64.
+// ============================================================================
+// TIPE SIMPANAN (M1+M2, 23 Des 2026). `gk_r` = tipe yang DISIMPAN di memori untuk bobot induk, state optimizer
+// (m, v), emb_karakter (val & grad), jalur residual (X0, X2, X_out, dX), dan ruang kerja kepala. Bawaan double =
+// engine lama PERSIS (bit-identik). -DGK_SIMPAN_F32 -> float: memori training 32 -> 16 byte/parameter. Hitungan
+// DI DALAM kernel (Adam, statistik layernorm, reduksi) tetap di register double; yang turun hanya simpanannya.
+// ============================================================================
+#ifdef GK_SIMPAN_F32
+typedef float gk_r;
+#if defined(GK_NAIF) || defined(GK_TIED_DOUBLE) || defined(GK_BLOK_DOUBLE)
+#error "GK_SIMPAN_F32 tidak bisa digabung dengan jalur lama GK_NAIF / GK_TIED_DOUBLE / GK_BLOK_DOUBLE"
+#endif
+#else
+typedef double gk_r;
+#endif
+// Salin host(double) <-> device(gk_r). Format checkpoint & berkas state TETAP double.
+inline void gk_unggah(gk_r* dst, const double* src, size_t n) {
+#ifdef GK_SIMPAN_F32
+    std::vector<float> t(src, src + n);
+    CUDA_CHECK(cudaMemcpy(dst, t.data(), sizeof(float) * n, cudaMemcpyHostToDevice));
+#else
+    CUDA_CHECK(cudaMemcpy(dst, src, sizeof(double) * n, cudaMemcpyHostToDevice));
+#endif
+}
+inline void gk_unduh(double* dst, const gk_r* src, size_t n) {
+#ifdef GK_SIMPAN_F32
+    std::vector<float> t(n);
+    CUDA_CHECK(cudaMemcpy(t.data(), src, sizeof(float) * n, cudaMemcpyDeviceToHost));
+    for (size_t i = 0; i < n; ++i) dst[i] = static_cast<double>(t[i]);
+#else
+    CUDA_CHECK(cudaMemcpy(dst, src, sizeof(double) * n, cudaMemcpyDeviceToHost));
+#endif
+}
+
 static inline dim3 gk_grid1d(int n, int threads) {
     return dim3((n + threads - 1) / threads);
 }
@@ -598,17 +631,19 @@ inline void gpu_adagrad_step(float* param, double* akumulasi, const float* grad,
 // copy terpisah karena compute-nya sendiri double). Sekarang diperluas ke
 // SEMUA parameter setelah kebukti lewat instrumentasi (test_adagrad_drift.cu)
 // parameter TANPA master copy (kayak ln1_gamma) ikut menyimpang besar juga.
-__global__ void gk_adagrad_step_master(double* val_master, float* val_compute, double* akumulasi,
+__global__ void gk_adagrad_step_master(gk_r* val_master, float* val_compute, gk_r* akumulasi,
                                         const float* grad, double lr, int total) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < total) {
         double g = static_cast<double>(grad[idx]);
-        akumulasi[idx] += g * g;
-        val_master[idx] -= lr * g / (sqrt(akumulasi[idx]) + 1e-8);
-        val_compute[idx] = static_cast<float>(val_master[idx]);
+        double a = static_cast<double>(akumulasi[idx]) + g * g;
+        akumulasi[idx] = static_cast<gk_r>(a);
+        double vm = static_cast<double>(val_master[idx]) - lr * g / (sqrt(a) + 1e-8);
+        val_master[idx] = static_cast<gk_r>(vm);
+        val_compute[idx] = static_cast<float>(vm);
     }
 }
-inline void gpu_adagrad_step_master(double* val_master, float* val_compute, double* akumulasi,
+inline void gpu_adagrad_step_master(gk_r* val_master, float* val_compute, gk_r* akumulasi,
                                      const float* grad, double lr, int total) {
     gk_adagrad_step_master<<<gk_grid1d(total, 256), 256>>>(val_master, val_compute, akumulasi, grad, lr, total);
 }
@@ -626,23 +661,29 @@ inline void gpu_adagrad_step_master(double* val_master, float* val_compute, doub
 // m/v DOUBLE (master, persis pola sebelumnya) -- param_compute (float)
 // di-refresh dari param_master tiap langkah, sama kayak AdaGrad master-copy.
 // `weight_decay` > 0 -> AdamW (decoupled). Lihat catatan di engine/tensor.hpp.
-__global__ void gk_adam_step_master(double* val_master, float* val_compute, double* m, double* v,
+// Hitungan di register double; m, v, val_master DISIMPAN gk_r. Dgn gk_r = double identik bit dgn versi lama.
+// Dgn GK_SIMPAN_F32 val_master boleh = val_compute (alamat sama): keduanya ditulis nilai yang sama.
+__global__ void gk_adam_step_master(gk_r* val_master, float* val_compute, gk_r* m, gk_r* v,
                                      const float* grad, double lr, double beta1, double beta2,
                                      double eps, double koreksi_bias1, double koreksi_bias2,
                                      double weight_decay, int total) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < total) {
         double g = static_cast<double>(grad[idx]);
-        m[idx] = beta1 * m[idx] + (1.0 - beta1) * g;
-        v[idx] = beta2 * v[idx] + (1.0 - beta2) * g * g;
-        double m_hat = m[idx] / koreksi_bias1;
-        double v_hat = v[idx] / koreksi_bias2;
+        double mm = beta1 * static_cast<double>(m[idx]) + (1.0 - beta1) * g;
+        double vv = beta2 * static_cast<double>(v[idx]) + (1.0 - beta2) * g * g;
+        m[idx] = static_cast<gk_r>(mm);
+        v[idx] = static_cast<gk_r>(vv);
+        double m_hat = mm / koreksi_bias1;
+        double v_hat = vv / koreksi_bias2;
         double langkah_adam = m_hat / (sqrt(v_hat) + eps);
-        val_master[idx] -= lr * (langkah_adam + weight_decay * val_master[idx]);
-        val_compute[idx] = static_cast<float>(val_master[idx]);
+        double vm = static_cast<double>(val_master[idx]);
+        vm -= lr * (langkah_adam + weight_decay * vm);
+        val_master[idx] = static_cast<gk_r>(vm);
+        val_compute[idx] = static_cast<float>(vm);
     }
 }
-inline void gpu_adam_step_master(double* val_master, float* val_compute, double* m, double* v,
+inline void gpu_adam_step_master(gk_r* val_master, float* val_compute, gk_r* m, gk_r* v,
                                   const float* grad, double lr, int langkah_t, int total,
                                   double weight_decay = 0.0,
                                   double beta1 = 0.9, double beta2 = 0.999, double eps = 1e-8) {
@@ -651,22 +692,26 @@ inline void gpu_adam_step_master(double* val_master, float* val_compute, double*
     gk_adam_step_master<<<gk_grid1d(total, 256), 256>>>(val_master, val_compute, m, v, grad, lr, beta1, beta2, eps, koreksi_bias1, koreksi_bias2, weight_decay, total);
 }
 // Versi full-double (khusus W_out, GpuParamD -- gak ada working copy terpisah).
-__global__ void gk_adam_step_dd(double* val, double* m, double* v, const double* grad,
+__global__ void gk_adam_step_dd(gk_r* val, gk_r* m, gk_r* v, const gk_r* grad,
                                  double lr, double beta1, double beta2, double eps,
                                  double koreksi_bias1, double koreksi_bias2,
                                  double weight_decay, int total) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < total) {
-        double g = grad[idx];
-        m[idx] = beta1 * m[idx] + (1.0 - beta1) * g;
-        v[idx] = beta2 * v[idx] + (1.0 - beta2) * g * g;
-        double m_hat = m[idx] / koreksi_bias1;
-        double v_hat = v[idx] / koreksi_bias2;
+        double g = static_cast<double>(grad[idx]);
+        double mm = beta1 * static_cast<double>(m[idx]) + (1.0 - beta1) * g;
+        double vv = beta2 * static_cast<double>(v[idx]) + (1.0 - beta2) * g * g;
+        m[idx] = static_cast<gk_r>(mm);
+        v[idx] = static_cast<gk_r>(vv);
+        double m_hat = mm / koreksi_bias1;
+        double v_hat = vv / koreksi_bias2;
         double langkah_adam = m_hat / (sqrt(v_hat) + eps);
-        val[idx] -= lr * (langkah_adam + weight_decay * val[idx]);
+        double w = static_cast<double>(val[idx]);
+        w -= lr * (langkah_adam + weight_decay * w);
+        val[idx] = static_cast<gk_r>(w);
     }
 }
-inline void gpu_adam_step_dd(double* val, double* m, double* v, const double* grad,
+inline void gpu_adam_step_dd(gk_r* val, gk_r* m, gk_r* v, const gk_r* grad,
                               double lr, int langkah_t, int total, double weight_decay = 0.0,
                               double beta1 = 0.9, double beta2 = 0.999, double eps = 1e-8) {
     double koreksi_bias1 = 1.0 - std::pow(beta1, langkah_t);
@@ -721,14 +766,14 @@ __device__ inline void sumsq_blok(const T* buf, double* total, int n) {
     if (t == 0) atomicAdd(total, s[0]);
 }
 __global__ void gk_sumsq_f(const float* buf, double* total, int n) { sumsq_blok(buf, total, n); }
-__global__ void gk_sumsq_d(const double* buf, double* total, int n) { sumsq_blok(buf, total, n); }
+__global__ void gk_sumsq_d(const gk_r* buf, double* total, int n) { sumsq_blok(buf, total, n); }
 __global__ void gk_scale_inplace_f(float* buf, float skala, int n) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < n) buf[idx] *= skala;
 }
-__global__ void gk_scale_inplace_d(double* buf, double skala, int n) {
+__global__ void gk_scale_inplace_d(gk_r* buf, double skala, int n) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < n) buf[idx] *= skala;
+    if (idx < n) buf[idx] = static_cast<gk_r>(buf[idx] * skala);
 }
 // Jumlah blok dibatasi 256: dengan grid-stride loop, blok yang lebih banyak cuma
 // menambah atomicAdd tanpa menambah paralelisme berguna.
@@ -737,9 +782,9 @@ static inline int gk_blok_sumsq(int n) {
     return b < 256 ? b : 256;
 }
 inline void gpu_sumsq_f(const float* buf, double* total, int n) { gk_sumsq_f<<<gk_blok_sumsq(n), SUMSQ_THREADS>>>(buf, total, n); }
-inline void gpu_sumsq_d(const double* buf, double* total, int n) { gk_sumsq_d<<<gk_blok_sumsq(n), SUMSQ_THREADS>>>(buf, total, n); }
+inline void gpu_sumsq_d(const gk_r* buf, double* total, int n) { gk_sumsq_d<<<gk_blok_sumsq(n), SUMSQ_THREADS>>>(buf, total, n); }
 inline void gpu_scale_inplace_f(float* buf, float skala, int n) { gk_scale_inplace_f<<<gk_grid1d(n, 256), 256>>>(buf, skala, n); }
-inline void gpu_scale_inplace_d(double* buf, double skala, int n) { gk_scale_inplace_d<<<gk_grid1d(n, 256), 256>>>(buf, skala, n); }
+inline void gpu_scale_inplace_d(gk_r* buf, double skala, int n) { gk_scale_inplace_d<<<gk_grid1d(n, 256), 256>>>(buf, skala, n); }
 
 // --- Varian yang membaca faktor skala DARI DEVICE, bukan dari host ---
 //
@@ -768,14 +813,14 @@ __global__ void gk_scale_inplace_f_dev(float* buf, const float* skala, int n) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < n) buf[idx] *= *skala;
 }
-__global__ void gk_scale_inplace_d_dev(double* buf, const double* skala, int n) {
+__global__ void gk_scale_inplace_d_dev(gk_r* buf, const double* skala, int n) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < n) buf[idx] *= *skala;
+    if (idx < n) buf[idx] = static_cast<gk_r>(buf[idx] * *skala);
 }
 inline void gpu_scale_inplace_f_dev(float* buf, const float* skala, int n) {
     gk_scale_inplace_f_dev<<<gk_grid1d(n, 256), 256>>>(buf, skala, n);
 }
-inline void gpu_scale_inplace_d_dev(double* buf, const double* skala, int n) {
+inline void gpu_scale_inplace_d_dev(gk_r* buf, const double* skala, int n) {
     gk_scale_inplace_d_dev<<<gk_grid1d(n, 256), 256>>>(buf, skala, n);
 }
 
@@ -787,8 +832,8 @@ inline void gpu_scale_inplace_d_dev(double* buf, const double* skala, int n) {
 inline void gpu_zero(float* buf, int total) {
     CUDA_CHECK(cudaMemset(buf, 0, sizeof(float) * static_cast<size_t>(total)));
 }
-inline void gpu_zero_d(double* buf, int total) {
-    CUDA_CHECK(cudaMemset(buf, 0, sizeof(double) * static_cast<size_t>(total)));
+inline void gpu_zero_d(gk_r* buf, int total) {
+    CUDA_CHECK(cudaMemset(buf, 0, sizeof(gk_r) * static_cast<size_t>(total)));
 }
 
 // ============================================================================
@@ -813,7 +858,7 @@ inline void gpu_zero_d(double* buf, int total) {
 // internal (attention/FFN) yang tetap float. Akumulasi internal (mean/var)
 // udah double dari perbaikan sebelumnya, sekarang tinggal terima input double
 // juga (gak perlu diconvert-turunkan ke float dulu sebelum masuk sini).
-__global__ void gk_layernorm_forward_din(const double* a, const float* gamma, const float* beta,
+__global__ void gk_layernorm_forward_din(const gk_r* a, const float* gamma, const float* beta,
                                           float* c, float* invstd_arr, float* xhat,
                                           int m, int n, float eps) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -832,14 +877,14 @@ __global__ void gk_layernorm_forward_din(const double* a, const float* gamma, co
         c[i * n + j] = static_cast<float>(static_cast<double>(gamma[j]) * xh + static_cast<double>(beta[j]));
     }
 }
-inline void gpu_layernorm_forward_din(const double* a, const float* gamma, const float* beta,
+inline void gpu_layernorm_forward_din(const gk_r* a, const float* gamma, const float* beta,
                                        float* c, float* invstd_arr, float* xhat, int m, int n) {
     gk_layernorm_forward_din<<<gk_grid1d(m, 64), 64>>>(a, gamma, beta, c, invstd_arr, xhat, m, n, 1e-5f);
 }
 // Backward layer_norm, versi OUTPUT (da) double -- dgamma/dbeta gak berubah
 // (masih float, sisi parameter, udah terbukti sehat dari diagnosa sebelumnya).
 __global__ void gk_layernorm_backward_da_dout(const float* dc, const float* gamma, const float* xhat,
-                                               const float* invstd_arr, double* da, int m, int n) {
+                                               const float* invstd_arr, gk_r* da, int m, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= m) return;
     double invstd = static_cast<double>(invstd_arr[i]);
@@ -851,11 +896,11 @@ __global__ void gk_layernorm_backward_da_dout(const float* dc, const float* gamm
     }
     for (int j = 0; j < n; ++j) {
         double dxh = static_cast<double>(dc[i * n + j]) * static_cast<double>(gamma[j]);
-        da[i * n + j] += (invstd / n) * (n * dxh - sum_dxhat - static_cast<double>(xhat[i * n + j]) * sum_dxhat_xhat);
+        da[i * n + j] = static_cast<gk_r>(da[i * n + j] + (invstd / n) * (n * dxh - sum_dxhat - static_cast<double>(xhat[i * n + j]) * sum_dxhat_xhat));
     }
 }
 inline void gpu_layernorm_backward_dout(const float* dc, const float* gamma, const float* xhat,
-                                         const float* invstd_arr, double* da, float* dgamma, float* dbeta,
+                                         const float* invstd_arr, gk_r* da, float* dgamma, float* dbeta,
                                          int m, int n) {
     gk_layernorm_backward_gamma_beta<<<gk_grid1d(n, 64), 64>>>(dc, xhat, dgamma, dbeta, m, n);
     gk_layernorm_backward_da_dout<<<gk_grid1d(m, 64), 64>>>(dc, gamma, xhat, invstd_arr, da, m, n);
@@ -863,18 +908,19 @@ inline void gpu_layernorm_backward_dout(const float* dc, const float* gamma, con
 
 // tambah residual "campuran": c(double) = a(double) + b(float) -- dipakai
 // X2=X_in+attn_out dan X_out=X2+ff_out. Non-broadcast, 1-ke-1, gak butuh atomic.
-__global__ void gk_add_mixed_forward(const double* a, const float* b, double* c, int total) {
+__global__ void gk_add_mixed_forward(const gk_r* a, const float* b, gk_r* c, int total) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < total) c[idx] = a[idx] + static_cast<double>(b[idx]);
+    if (idx < total) c[idx] = static_cast<gk_r>(static_cast<double>(a[idx]) + static_cast<double>(b[idx]));
 }
-__global__ void gk_add_mixed_backward(const double* dc, double* da, float* db, int total) {
+__global__ void gk_add_mixed_backward(const gk_r* dc, gk_r* da, float* db, int total) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < total) { da[idx] += dc[idx]; db[idx] += static_cast<float>(dc[idx]); }
+    if (idx < total) { da[idx] = static_cast<gk_r>(static_cast<double>(da[idx]) + static_cast<double>(dc[idx]));
+                       db[idx] += static_cast<float>(dc[idx]); }
 }
-inline void gpu_add_mixed_forward(const double* a, const float* b, double* c, int total) {
+inline void gpu_add_mixed_forward(const gk_r* a, const float* b, gk_r* c, int total) {
     gk_add_mixed_forward<<<gk_grid1d(total, 256), 256>>>(a, b, c, total);
 }
-inline void gpu_add_mixed_backward(const double* dc, double* da, float* db, int total) {
+inline void gpu_add_mixed_backward(const gk_r* dc, gk_r* da, float* db, int total) {
     gk_add_mixed_backward<<<gk_grid1d(total, 256), 256>>>(dc, da, db, total);
 }
 
@@ -956,8 +1002,8 @@ inline void gpu_matmul_wout_backward(const double* a, const double* b, const flo
 
 // layer_norm_baris, versi INPUT double DAN OUTPUT double (khusus ln_akhir,
 // satu-satunya layernorm yang langsung nyambung ke W_out double).
-__global__ void gk_layernorm_forward_dd(const double* a, const float* gamma, const float* beta,
-                                         double* c, float* invstd_arr, float* xhat,
+__global__ void gk_layernorm_forward_dd(const gk_r* a, const float* gamma, const float* beta,
+                                         gk_r* c, float* invstd_arr, float* xhat,
                                          int m, int n, float eps) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= m) return;
@@ -972,57 +1018,60 @@ __global__ void gk_layernorm_forward_dd(const double* a, const float* gamma, con
     for (int j = 0; j < n; ++j) {
         double xh = (a[i * n + j] - mean) * invstd;
         xhat[i * n + j] = static_cast<float>(xh);
-        c[i * n + j] = static_cast<double>(gamma[j]) * xh + static_cast<double>(beta[j]);
+        c[i * n + j] = static_cast<gk_r>(static_cast<double>(gamma[j]) * xh + static_cast<double>(beta[j]));
     }
 }
-__global__ void gk_layernorm_backward_gamma_beta_ddc(const double* dc, const float* xhat,
+__global__ void gk_layernorm_backward_gamma_beta_ddc(const gk_r* dc, const float* xhat,
                                                        float* dgamma, float* dbeta, int m, int n) {
     int j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= n) return;
     double dg = 0.0, db = 0.0;
     for (int i = 0; i < m; ++i) {
-        dg += dc[i * n + j] * static_cast<double>(xhat[i * n + j]);
-        db += dc[i * n + j];
+        const double d = static_cast<double>(dc[i * n + j]);
+        dg += d * static_cast<double>(xhat[i * n + j]);
+        db += d;
     }
     dgamma[j] += static_cast<float>(dg);
     dbeta[j] += static_cast<float>(db);
 }
-__global__ void gk_layernorm_backward_da_dd(const double* dc, const float* gamma, const float* xhat,
-                                             const float* invstd_arr, double* da, int m, int n) {
+__global__ void gk_layernorm_backward_da_dd(const gk_r* dc, const float* gamma, const float* xhat,
+                                             const float* invstd_arr, gk_r* da, int m, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= m) return;
     double invstd = static_cast<double>(invstd_arr[i]);
     double sum_dxhat = 0.0, sum_dxhat_xhat = 0.0;
     for (int j = 0; j < n; ++j) {
-        double dxh = dc[i * n + j] * static_cast<double>(gamma[j]);
+        double dxh = static_cast<double>(dc[i * n + j]) * static_cast<double>(gamma[j]);
         sum_dxhat += dxh;
         sum_dxhat_xhat += dxh * static_cast<double>(xhat[i * n + j]);
     }
     for (int j = 0; j < n; ++j) {
-        double dxh = dc[i * n + j] * static_cast<double>(gamma[j]);
-        da[i * n + j] += (invstd / n) * (n * dxh - sum_dxhat - static_cast<double>(xhat[i * n + j]) * sum_dxhat_xhat);
+        double dxh = static_cast<double>(dc[i * n + j]) * static_cast<double>(gamma[j]);
+        da[i * n + j] = static_cast<gk_r>(da[i * n + j] + (invstd / n) * (n * dxh - sum_dxhat - static_cast<double>(xhat[i * n + j]) * sum_dxhat_xhat));
     }
 }
-inline void gpu_layernorm_forward_dd(const double* a, const float* gamma, const float* beta,
-                                      double* c, float* invstd_arr, float* xhat, int m, int n) {
+inline void gpu_layernorm_forward_dd(const gk_r* a, const float* gamma, const float* beta,
+                                      gk_r* c, float* invstd_arr, float* xhat, int m, int n) {
     gk_layernorm_forward_dd<<<gk_grid1d(m, 64), 64>>>(a, gamma, beta, c, invstd_arr, xhat, m, n, 1e-5f);
 }
-inline void gpu_layernorm_backward_dd(const double* dc, const float* gamma, const float* xhat,
-                                       const float* invstd_arr, double* da, float* dgamma, float* dbeta,
+inline void gpu_layernorm_backward_dd(const gk_r* dc, const float* gamma, const float* xhat,
+                                       const float* invstd_arr, gk_r* da, float* dgamma, float* dbeta,
                                        int m, int n) {
     gk_layernorm_backward_gamma_beta_ddc<<<gk_grid1d(n, 64), 64>>>(dc, xhat, dgamma, dbeta, m, n);
     gk_layernorm_backward_da_dd<<<gk_grid1d(m, 64), 64>>>(dc, gamma, xhat, invstd_arr, da, m, n);
 }
 
 // AdaGrad SEPENUHNYA double (param, grad, akumulasi) -- khusus W_out.
-__global__ void gk_adagrad_step_dd(double* param, double* akumulasi, const double* grad, double lr, int total) {
+__global__ void gk_adagrad_step_dd(gk_r* param, gk_r* akumulasi, const gk_r* grad, double lr, int total) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < total) {
-        akumulasi[idx] += grad[idx] * grad[idx];
-        param[idx] -= lr * grad[idx] / (sqrt(akumulasi[idx]) + 1e-8);
+        const double g = static_cast<double>(grad[idx]);
+        const double a = static_cast<double>(akumulasi[idx]) + g * g;
+        akumulasi[idx] = static_cast<gk_r>(a);
+        param[idx] = static_cast<gk_r>(static_cast<double>(param[idx]) - lr * g / (sqrt(a) + 1e-8));
     }
 }
-inline void gpu_adagrad_step_dd(double* param, double* akumulasi, const double* grad, double lr, int total) {
+inline void gpu_adagrad_step_dd(gk_r* param, gk_r* akumulasi, const gk_r* grad, double lr, int total) {
     gk_adagrad_step_dd<<<gk_grid1d(total, 256), 256>>>(param, akumulasi, grad, lr, total);
 }
 
@@ -1155,12 +1204,12 @@ __global__ void gk_matmul_tied_backward_dx_partial(const float* dc, const double
     for (int j = j0; j < j1; ++j) acc += static_cast<double>(dc[i * n + j]) * emb[j * k + p];
     parsial[(size_t)s * m * k + (size_t)i * k + p] = acc;
 }
-__global__ void gk_reduksi_parsial_dx(const double* parsial, double* dx, int m, int k) {
+__global__ void gk_reduksi_parsial_dx(const gk_r* parsial, gk_r* dx, int m, int k) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= m * k) return;
     double acc = 0.0;
-    for (int s = 0; s < SPLIT_J; ++s) acc += parsial[(size_t)s * m * k + idx];
-    dx[idx] += acc;                            // += , sama seperti kernel lama
+    for (int s = 0; s < SPLIT_J; ++s) acc += static_cast<double>(parsial[(size_t)s * m * k + idx]);
+    dx[idx] = static_cast<gk_r>(dx[idx] + acc);   // += , sama seperti kernel lama
 }
 
 // ============================================================================
@@ -1215,7 +1264,7 @@ __device__ __forceinline__ void df_fma_bf(float ah, float al, float b, float& s_
 // shared bebas konflik & tulis global coalesced. Ubin reduksi 16.
 #define GK_RB 4
 #define GK_UB (GK_TS * GK_RB)   // 64
-__global__ void gk_tied_fwd_df64(const double* __restrict__ x, const double* __restrict__ emb,
+__global__ void gk_tied_fwd_df64(const gk_r* __restrict__ x, const gk_r* __restrict__ emb,
                                  float* __restrict__ c, int m, int k, int n,
                                  const float* __restrict__ bias = nullptr) {
     __shared__ float Xh[GK_TS][GK_UB + 1], Xl[GK_TS][GK_UB + 1];   // [p][i]
@@ -1253,8 +1302,8 @@ __global__ void gk_tied_fwd_df64(const double* __restrict__ x, const double* __r
     }
 }
 // demb[j][p] += sum_i dc[i][j] * x[i][p]
-__global__ void gk_tied_demb_df64(const double* __restrict__ x, const float* __restrict__ dc,
-                                  double* __restrict__ demb, int m, int k, int n) {
+__global__ void gk_tied_demb_df64(const gk_r* __restrict__ x, const float* __restrict__ dc,
+                                  gk_r* __restrict__ demb, int m, int k, int n) {
     __shared__ float D[GK_TS][GK_UB + 1];                        // [i][j]
     __shared__ float Xh[GK_TS][GK_UB + 1], Xl[GK_TS][GK_UB + 1];    // [i][p]
     const int tx = threadIdx.x, ty = threadIdx.y, tid = ty * GK_TS + tx;
@@ -1284,12 +1333,12 @@ __global__ void gk_tied_demb_df64(const double* __restrict__ x, const float* __r
     for (int r = 0; r < GK_RB; ++r) {
         int j = jb + ty + GK_TS * r;
         #pragma unroll
-        for (int s = 0; s < GK_RB; ++s) { int p = pb + tx + GK_TS * s; if (j < n && p < k) demb[(size_t)j * k + p] += (double)sh[r][s] + (double)sl[r][s]; }
+        for (int s = 0; s < GK_RB; ++s) { int p = pb + tx + GK_TS * s; if (j < n && p < k) demb[(size_t)j * k + p] = static_cast<gk_r>(demb[(size_t)j * k + p] + ((double)sh[r][s] + (double)sl[r][s])); }
     }
 }
 // parsial[s][i][p] = sum_{j di potongan s} dc[i][j] * emb[j][p]
-__global__ void gk_tied_dx_parsial_df64(const float* __restrict__ dc, const double* __restrict__ emb,
-                                        double* __restrict__ parsial, int m, int k, int n) {
+__global__ void gk_tied_dx_parsial_df64(const float* __restrict__ dc, const gk_r* __restrict__ emb,
+                                        gk_r* __restrict__ parsial, int m, int k, int n) {
     __shared__ float D[GK_TS][GK_UB + 1];                        // [j][i]
     __shared__ float Eh[GK_TS][GK_UB + 1], El[GK_TS][GK_UB + 1];    // [j][p]
     const int tx = threadIdx.x, ty = threadIdx.y, tid = ty * GK_TS + tx;
@@ -1324,13 +1373,13 @@ __global__ void gk_tied_dx_parsial_df64(const float* __restrict__ dc, const doub
         int i = ib + ty + GK_TS * r;
         #pragma unroll
         for (int s = 0; s < GK_RB; ++s) { int p = pb + tx + GK_TS * s;
-            if (i < m && p < k) parsial[(size_t)sp * m * k + (size_t)i * k + p] = (double)sh[r][s] + (double)sl[r][s]; }
+            if (i < m && p < k) parsial[(size_t)sp * m * k + (size_t)i * k + p] = static_cast<gk_r>((double)sh[r][s] + (double)sl[r][s]); }
     }
 }
 inline dim3 gk_grid_ub(int baris, int kolom) { return dim3((kolom + GK_UB - 1) / GK_UB, (baris + GK_UB - 1) / GK_UB); }
 
 
-inline void gpu_matmul_tied_forward(const double* x, const double* emb, float* c, int m, int k, int n) {
+inline void gpu_matmul_tied_forward(const gk_r* x, const gk_r* emb, float* c, int m, int k, int n) {
     dim3 block(GK_TS, GK_TS);
 #if defined(GK_NAIF)
     gk_matmul_tied_forward<<<gk_grid2d(m, n, block), block>>>(x, emb, c, m, k, n);
@@ -1340,8 +1389,8 @@ inline void gpu_matmul_tied_forward(const double* x, const double* emb, float* c
     gk_tied_fwd_df64<<<gk_grid_ub(m, n), block>>>(x, emb, c, m, k, n);
 #endif
 }
-inline void gpu_matmul_tied_backward(const double* x, const double* emb, const float* dc,
-                                      double* dx, double* demb, double* dx_parsial,
+inline void gpu_matmul_tied_backward(const gk_r* x, const gk_r* emb, const float* dc,
+                                      gk_r* dx, gk_r* demb, gk_r* dx_parsial,
                                       int m, int k, int n) {
     GK_JAM("kepala bwd (dx+demb)");
     dim3 block(16, 16);
@@ -1419,16 +1468,16 @@ inline void gpu_add_mask_batched_forward(const float* a, const float* mask, floa
 inline void gpu_add_mask_batched_backward(const float* dc, float* da, int total) {
     gk_add_mask_batched_backward<<<gk_grid1d(total, 256), 256>>>(dc, da, total);
 }
-__global__ void gk_embed_forward_tied_rows(const double* emb_karakter, const float* emb_posisi,
-                                            const int* token_id, double* X, int rows, int T, int d_model) {
+__global__ void gk_embed_forward_tied_rows(const gk_r* emb_karakter, const float* emb_posisi,
+                                            const int* token_id, gk_r* X, int rows, int T, int d_model) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < rows * d_model) {
         int r = idx / d_model, j = idx % d_model, t = r % T;
-        X[idx] = emb_karakter[token_id[r] * d_model + j] + static_cast<double>(emb_posisi[t * d_model + j]);
+        X[idx] = static_cast<gk_r>(static_cast<double>(emb_karakter[token_id[r] * d_model + j]) + static_cast<double>(emb_posisi[t * d_model + j]));
     }
 }
-__global__ void gk_embed_backward_tied_rows(const double* dX, const int* token_id,
-                                             double* d_emb_karakter, float* d_emb_posisi,
+__global__ void gk_embed_backward_tied_rows(const gk_r* dX, const int* token_id,
+                                             gk_r* d_emb_karakter, float* d_emb_posisi,
                                              int rows, int T, int d_model) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < rows * d_model) {
@@ -1437,11 +1486,11 @@ __global__ void gk_embed_backward_tied_rows(const double* dX, const int* token_i
         atomicAdd(&d_emb_posisi[t * d_model + j], static_cast<float>(dX[idx]));
     }
 }
-inline void gpu_embed_forward_tied_rows(const double* emb_karakter, const float* emb_posisi,
-                                         const int* token_id, double* X, int rows, int T, int d_model) {
+inline void gpu_embed_forward_tied_rows(const gk_r* emb_karakter, const float* emb_posisi,
+                                         const int* token_id, gk_r* X, int rows, int T, int d_model) {
     gk_embed_forward_tied_rows<<<gk_grid1d(rows * d_model, 256), 256>>>(emb_karakter, emb_posisi, token_id, X, rows, T, d_model);
 }
-inline void gpu_embed_backward_tied_rows(const double* dX, const int* token_id, double* d_emb_karakter,
+inline void gpu_embed_backward_tied_rows(const gk_r* dX, const int* token_id, gk_r* d_emb_karakter,
                                           float* d_emb_posisi, int rows, int T, int d_model) {
     gk_embed_backward_tied_rows<<<gk_grid1d(rows * d_model, 256), 256>>>(dX, token_id, d_emb_karakter, d_emb_posisi, rows, T, d_model);
 }

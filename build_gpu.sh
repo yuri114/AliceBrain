@@ -5,7 +5,9 @@
 #   (cl /std:c++17 /O2 /openmp) -> di sini g++ -O2 -std=c++17 -fopenmp.
 # Keluaran SENGAJA tetap bernama *.exe: Linux tak peduli ekstensi, dan puluhan skrip Python memanggil "./xxx.exe".
 # Pakai: bash build_gpu.sh [folder_keluar=.]
-# CATATAN: ditulis di Windows (9 & 21 Des 2026), BELUM pernah dijalankan di Linux -- uji dulu (lihat MIGRASI_LINUX.md).
+# PRESISI (23 Des 2026): produksi = -DGK_MM_F32 -DGK_KEPALA_F32 (matmul blok & kepala keluaran FP32), lolos validasi run
+#   penuh L4 d356 (HASIL_EKSPERIMEN.md "VONIS VALIDASI ENGINE"). Cap versi diberi akhiran "-f32" karena hash saja tak
+#   memuat sakelar. Engine df64 lama: PRESISI=df64 bash build_gpu.sh
 set -u
 cd "$(dirname "$0")"
 KELUAR="${1:-.}"
@@ -13,6 +15,10 @@ HASH="$(git rev-parse --short HEAD)"
 if [ -n "$(git status --porcelain -- engine engine_gpu tokenizer generate_util.hpp buat_sft.cpp generate_konteks.cpp)" ]; then
     HASH="$HASH-dirty"
 fi
+PRESISI="${PRESISI:-f32}"
+if [ "$PRESISI" = "f32" ]; then SAKELAR="-DGK_MM_F32 -DGK_KEPALA_F32"; HASH="$HASH-f32"
+elif [ "$PRESISI" = "df64" ]; then SAKELAR=""
+else echo "PRESISI harus f32 atau df64"; exit 1; fi
 mkdir -p "$KELUAR"
 gagal=0
 bangun() {  # $1 = perintah compiler (tanpa -o), $2 = sumber, $3 = nama keluaran
@@ -21,7 +27,7 @@ bangun() {  # $1 = perintah compiler (tanpa -o), $2 = sumber, $3 = nama keluaran
     $1 -DALICE_VERSI="\"$HASH\"" "$2" -o "$out" 2>&1 | grep -i "error"
     if [ -f "$out" ]; then echo "ok  $out  (versi $HASH)"; else echo "GAGAL: $out"; gagal=1; fi
 }
-NVCC="nvcc -O2 -std=c++17 -diag-suppress 221,177"
+NVCC="nvcc -O2 -std=c++17 -diag-suppress 221,177 $SAKELAR"
 GXX="g++ -O2 -std=c++17 -fopenmp"
 bangun "$NVCC" engine_gpu/train_gpu.cu          train_gpu_cepat.exe
 bangun "$NVCC" engine_gpu/latih_sft_gpu.cu      latih_sft_gpu.exe

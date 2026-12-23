@@ -111,17 +111,16 @@ inline int gk_paksa_konfig() {
     static int v = [] { const char* e = std::getenv("GK_MM_KONFIG"); return e ? std::atoi(e) : -1; }();
     return v;
 }
-// Heuristik awal (disetel ulang dgn bench sesudah validasi): ubin terbesar yang masih memberi >= ~2 gelombang blok di 30 SM,
-// bentuk sempit/kecil (atensi 64x64, Q/K/V per head) tetap ke kernel lama.
+// Heuristik (23 Des 2026, dari uji_mm.cu di 80 W): ubin 128x128 (k1, + split-K bila blok sedikit) tercepat atau seri di
+// SEMUA bentuk blok L4 d356, termasuk yang sempit (n=89 Q/K/V z12: 0,37 vs 0,54 ms kernel lama; 1024x356: 0,12-0,48 vs
+// 0,16-0,67 ms ubin kecil). Ubin kecil k2-k4 tak pernah menang berarti -> hanya dipakai lewat GK_MM_KONFIG.
+// Bentuk atensi (m = panjang konteks 64) tetap ke kernel lama.
 inline int gk_pilih_konfig(int m, int n, int K, int batch) {
     const int paksa = gk_paksa_konfig();
     if (paksa >= 0) return paksa;
-    if (m < 128 || n < 128 || K < 64) return 0;
-    auto blok = [&](int k) { const auto& g = GK_KONFIG_MM[k];
-        return (long long)((m + g.bm - 1) / g.bm) * ((n + g.bn - 1) / g.bn) * batch; };
-    if (blok(1) >= 60) return 1;
-    if (m >= n ? blok(2) >= 60 : blok(3) >= 60) return m >= n ? 2 : 3;
-    return 4;
+    (void)n; (void)batch;
+    if (m < 128 || K < 64) return 0;
+    return 1;
 }
 
 // Jalankan konfigurasi k (1..4). Split-K bila blok terlalu sedikit utk mengisi GPU (deterministik: parsial double + reduksi berurutan).

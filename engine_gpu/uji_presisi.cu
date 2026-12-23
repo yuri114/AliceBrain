@@ -18,8 +18,8 @@ static std::vector<double> ambil_f(const float* d, int n) {
     std::vector<float> f(n); CUDA_CHECK(cudaMemcpy(f.data(), d, 4 * n, cudaMemcpyDeviceToHost));
     return std::vector<double>(f.begin(), f.end());
 }
-static std::vector<double> ambil_d(const double* d, int n) {
-    std::vector<double> f(n); CUDA_CHECK(cudaMemcpy(f.data(), d, 8 * n, cudaMemcpyDeviceToHost)); return f;
+static std::vector<double> ambil_d(const gk_r* d, int n) {   // gk_r: double bawaan, float dgn GK_SIMPAN_F32
+    std::vector<double> f(n); gk_unduh(f.data(), d, n); return f;
 }
 
 int main(int argc, char** argv) {

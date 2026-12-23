@@ -1,5 +1,5 @@
 # Bangun exe GPU produksi AliceBrain dari kode di repo, dengan CAP VERSI (hash commit git) tertanam.
-# Perintah nvcc PERSIS sama dengan build produksi lama (13 Okt): -O2 -std=c++17 -Xcompiler /wd4819 -diag-suppress 221,177.
+# 23 Des 2026: + -DGK_MM_F32 -DGK_KEPALA_F32 (engine FP32, lolos validasi; cap versi berakhiran -f32). Dasar lama (13 Okt): -O2 -std=c++17 -Xcompiler /wd4819 -diag-suppress 221,177.
 # Cap versi = "<hash>" bila pohon kerja bersih, "<hash>-dirty" bila ada perubahan belum di-commit.
 # Pakai: powershell -ExecutionPolicy Bypass -File build_gpu.ps1 [folder_keluar=.]
 param([string]$Keluar = ".")
@@ -20,7 +20,7 @@ $target = @(
 $gagal = 0
 foreach ($t in $target) {
     $out = Join-Path $Keluar $t[1]
-    cmd /c "call `"$vcvars`" x64 >nul 2>nul && nvcc -O2 -std=c++17 -Xcompiler /wd4819 -diag-suppress 221,177 -DALICE_VERSI=\`"$hash\`" $($t[0]) -o `"$out`" 2>&1" | Select-String "error" | ForEach-Object { $_; $script:gagal = 1 }
+    cmd /c "call `"$vcvars`" x64 >nul 2>nul && nvcc -O2 -std=c++17 -Xcompiler /wd4819 -diag-suppress 221,177 -DGK_MM_F32 -DGK_KEPALA_F32 -DALICE_VERSI=\`"$hash-f32\`" $($t[0]) -o `"$out`" 2>&1" | Select-String "error" | ForEach-Object { $_; $script:gagal = 1 }
     if (-not (Test-Path $out)) { Write-Output "GAGAL: $out"; $gagal = 1 } else { Write-Output "ok  $out  (versi $hash)" }
 }
 exit $gagal
