@@ -8,8 +8,9 @@
 # PRESISI (23 Des 2026): produksi = -DGK_MM_F32 -DGK_KEPALA_F32 (matmul blok & kepala keluaran FP32), lolos validasi run
 #   penuh L4 d356 (HASIL_EKSPERIMEN.md "VONIS VALIDASI ENGINE"). Cap versi diberi akhiran "-f32" karena hash saja tak
 #   memuat sakelar. Engine df64 lama: PRESISI=df64 bash build_gpu.sh
-# PAKET 1 (23 Des 2026, BELUM produksi -- menunggu validasi run penuh): PRESISI=p1 = f32 + -DGK_SIMPAN_F32 -DGK_MM_V2 (kernel v2,
-#   bobot induk/state Adam/embedding/residual float, Adam terlebur, sinkronisasi ditunda). Cap versi berakhiran "-p1".
+# PAKET 1 = PRODUKSI sejak 24 Des 2026 (lolos validasi run penuh, HASIL_EKSPERIMEN.md "VONIS VALIDASI PAKET 1"): PRESISI=p1 =
+#   f32 + -DGK_SIMPAN_F32 -DGK_MM_V2 (kernel v2, bobot induk/state Adam/embedding/residual float, Adam terlebur, sinkronisasi
+#   ditunda). Cap versi berakhiran "-p1". Engine FP32 sebelumnya: PRESISI=f32 (exe cadangan build_uji/lama_f32/).
 set -u
 cd "$(dirname "$0")"
 KELUAR="${1:-.}"
@@ -17,7 +18,7 @@ HASH="$(git rev-parse --short HEAD)"
 if [ -n "$(git status --porcelain -- engine engine_gpu tokenizer generate_util.hpp buat_sft.cpp generate_konteks.cpp)" ]; then
     HASH="$HASH-dirty"
 fi
-PRESISI="${PRESISI:-f32}"
+PRESISI="${PRESISI:-p1}"
 if [ "$PRESISI" = "f32" ]; then SAKELAR="-DGK_MM_F32 -DGK_KEPALA_F32"; HASH="$HASH-f32"
 elif [ "$PRESISI" = "p1" ]; then SAKELAR="-DGK_MM_F32 -DGK_KEPALA_F32 -DGK_SIMPAN_F32 -DGK_MM_V2"; HASH="$HASH-p1"
 elif [ "$PRESISI" = "df64" ]; then SAKELAR=""
@@ -27,7 +28,7 @@ gagal=0
 bangun() {  # $1 = perintah compiler (tanpa -o), $2 = sumber, $3 = nama keluaran
     local out="$KELUAR/$3"
     rm -f "$out"
-    $1 -DALICE_VERSI="\"$HASH\"" "$2" -o "$out" 2>&1 | grep -i "error"
+    $1 -DALICE_VERSI="\"$HASH\"" "$2" -o "$out" 2>&1 | grep -iw "error"
     if [ -f "$out" ]; then echo "ok  $out  (versi $HASH)"; else echo "GAGAL: $out"; gagal=1; fi
 }
 NVCC="nvcc -O2 -std=c++17 -diag-suppress 221,177 $SAKELAR"
