@@ -37,7 +37,7 @@ Ukuran model (semua 4 head, d_ff = 4 × d_model, vocab 8.000):
 | d464 | 2 | 464 | 8.926.080 | selesai, juara sebelumnya (dengan DPO) |
 | L4 d356 | 4 | 356 | 8.975.640 | selesai, **model terbaik** (dengan DPO) dan loss terbaik |
 | d696 | 2 | 696 | 17.260.448 | selesai |
-| L4 d520 | 4 | 520 | 17.200.240 | berikutnya |
+| L4 d520 | 4 | 520 | 17.200.240 | ditunda sampai optimasi engine tuntas |
 
 ## Progres
 
@@ -53,13 +53,34 @@ Ukuran model (semua 4 head, d_ff = 4 × d_model, vocab 8.000):
   sama-sama menurunkan loss sekitar 0,07 di set uji bersih. Sebelum DPO, uji bicaranya masih seri dengan d464.
   4 lapis dengan separuh parameter mengalahkan d696 di loss, jadi kedalaman adalah cara termurah menurunkan loss,
   dan sesudah DPO keunggulan L4 itu akhirnya terlihat di uji bicara.
-- **Sedang berjalan:** optimasi engine GPU. Matmul FP32 dan penggabungan proyeksi Q/K/V memberi 2,0–2,4×
-  lebih cepat. Galat gradien per langkahnya sekitar 1e-6, tapi masih divalidasi dengan run penuh 9 juta
-  parameter terhadap hasil lama sebelum dipakai di produksi.
-- **Berikutnya:** L4 d520 (17,2 juta parameter, 4 lapis). Jarak loss-nya terhadap d464 diperkirakan cukup besar
-  untuk terlihat di uji bicara, dan korpus dialog tahap 6 sedang dibuat untuk ukuran ini.
+- **Sedang berjalan:** optimasi engine GPU, dengan dua sasaran yang setara: **lebih cepat** dan **lebih hemat
+  memori**. Matmul FP32 dan penggabungan proyeksi Q/K/V sudah memberi 2,0–2,4× lebih cepat. Validasi run penuh
+  9 juta parameter terhadap hasil lama: val keempat epoch pretraining berada dalam ±0,003 dari acuan; SFT dan
+  set kontrol sedang berjalan.
+- **Berikutnya:** [peta jalan optimasi](#peta-jalan-optimasi) di skala 9 juta parameter. Model baru diperbesar
+  (L4 d520, 17,2 juta parameter) sesudah optimasi ini tuntas.
 - **Batas yang diketahui:** pemilih dalam kolam mentok di AUC ~0,6. Hambatan utamanya ada pada
   pemahaman model, bukan pada cara memilih balasan.
+
+## Peta jalan optimasi
+
+Dikerjakan di L4 d356 (9 juta parameter) karena acuannya lengkap. Setiap perubahan angka divalidasi dengan run penuh
+terhadap hasil lama, dengan batas yang ditetapkan sebelum hasil keluar.
+
+Titik awal: 50 ms per langkah (batch 16), dan **32 byte memori per parameter** saat training, karena bobot induk dan
+state optimizer masih double. Checkpoint 72 MB.
+
+| Urutan | Langkah | Sasaran |
+|---|---|---|
+| 1 | Tutup validasi engine FP32 (SFT + set kontrol) | engine cepat jadi produksi |
+| 2 | Kernel matmul baru, kepala keluaran membaca float, Adam satu kernel, sinkronisasi CPU–GPU dikurangi, bobot induk dan state optimizer float, aliran residual float (satu run validasi) | ~1,5–2× lebih cepat; memori training 32 → 16–20 byte per parameter |
+| 3 | Kuantisasi per matriks berdasarkan sensitivitas; embedding token sering presisi tinggi, token langka 4-bit (tanpa training) | checkpoint 72 MB → ~5–9 MB |
+| 4 | Tensor core TF32, presisi dipilih per bagian (run tersendiri) | matmul ~1,5–2× lagi |
+| 5 | Batch lebih besar (run tersendiri + uji bicara) | langkah lebih sedikit |
+| 6 | Nanti, saat model besar: BF16, Adam 8-bit, gradient checkpointing | memori 2–4× lagi |
+
+Catatan: menurunkan presisi pernah kalah di model 1,1 juta parameter (Agustus 2026). Validasi sekarang di 9 juta
+parameter sejauh ini setara, tapi langkah yang menyentuh bobot induk dan embedding tetap diawasi paling ketat.
 
 ## Jalur pengembangan
 
