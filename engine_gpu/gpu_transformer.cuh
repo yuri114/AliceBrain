@@ -424,6 +424,41 @@ inline void block_adam_step(GpuBlock& blk, double lr, int langkah_t, double wd =
     param_adam_step(blk.bff1, lr, langkah_t);  param_adam_step(blk.bff2, lr, langkah_t);
 }
 
+#ifdef GK_SIMPAN_F32
+// ============================================================================
+// K3 (23 Des 2026): Adam TERLEBUR -- satu peluncuran untuk SEMUA parameter (dulu ~89 peluncuran per langkah). Tabel segmen
+// (w, g, m, v, n, wd) dibangun sekali dan dibangun ulang bila jumlah blok berubah (growing). Tiap blok CUDA memegang satu
+// potongan GK_ADAM_POTONG elemen dari satu segmen. Dgn simpanan float, val_master = val, jadi cukup satu w.
+// Tipe hitung (uji_adam.cu, 5 langkah, gradien identik): -DGK_ADAM_HITUNG_F64 = double, identik BIT dgn jalur per-parameter,
+// Adam 5,3 ms/langkah; BAWAAN float = beda 3e-7 relatif (<= 2 ulp float), Adam 0,85 ms (batas bandwidth) -- FP64 RTX 3060 1/64.
+// ============================================================================
+struct GkSegAdam { float* w; const float* g; float* m; float* v; int n; double wd; };
+constexpr int GK_ADAM_POTONG = 4096;
+#ifdef GK_ADAM_HITUNG_F64
+typedef double gk_adam_t;
+#else
+typedef float gk_adam_t;
+#endif
+__global__ void gk_adam_lebur(const GkSegAdam* __restrict__ seg, const int2* __restrict__ potong, gk_adam_t lr, gk_adam_t b1,
+                              gk_adam_t b2, gk_adam_t eps, gk_adam_t kb1, gk_adam_t kb2) {
+    const int2 pc = potong[blockIdx.x];
+    const GkSegAdam s = seg[pc.x];
+    const int akhir = min(s.n, pc.y + GK_ADAM_POTONG);
+    const gk_adam_t wd = static_cast<gk_adam_t>(s.wd);
+    for (int i = pc.y + threadIdx.x; i < akhir; i += blockDim.x) {
+        const gk_adam_t g = static_cast<gk_adam_t>(s.g[i]);
+        const gk_adam_t mm = b1 * static_cast<gk_adam_t>(s.m[i]) + (static_cast<gk_adam_t>(1) - b1) * g;
+        const gk_adam_t vv = b2 * static_cast<gk_adam_t>(s.v[i]) + (static_cast<gk_adam_t>(1) - b2) * g * g;
+        s.m[i] = static_cast<float>(mm);
+        s.v[i] = static_cast<float>(vv);
+        const gk_adam_t langkah = (mm / kb1) / (sqrt(vv / kb2) + eps);
+        gk_adam_t w = static_cast<gk_adam_t>(s.w[i]);
+        w -= lr * (langkah + wd * w);
+        s.w[i] = static_cast<float>(w);
+    }
+}
+#endif
+
 // ============================================================================
 // GpuModel -- level atas: embedding, blocks, layernorm akhir, W_out/b_out,
 // cross-entropy. Mendukung GROWING (blocks.push_back + reinit readout),
@@ -464,6 +499,9 @@ struct GpuModel {
     float* d_bobot = nullptr;   // bobot loss per baris (SFT, 30 Sep 2026); lihat gpu_forward_batch
     float* d_loss_baris = nullptr;   // -log p per baris (SFT kontrastif, 2 Nov 2026)
     float* d_skala_baris = nullptr;  // pengali dlogits per baris (gpu_skala_dlogits_baris)
+#ifdef GK_SIMPAN_F32
+    GkSegAdam* d_seg_adam = nullptr; int2* d_potong_adam = nullptr; int n_potong_adam = 0; int n_blok_adam = -1; double wd_adam = -1.0;   // K3
+#endif
 };
 
 // `batch` = kapasitas urutan paralel. Blok-bloknya WAJIB dibuat dengan batch yang sama
@@ -681,7 +719,43 @@ inline void gpu_adagrad_step_model(GpuModel& m, float lr) {
     param_adagrad_step(m.b_out, lr);
     for (auto& blk : m.blocks) block_adagrad_step(blk, lr);
 }
+#ifdef GK_SIMPAN_F32
+// Urutan & aturan wd SAMA dgn jalur per-parameter di bawah: matriks bobot (emb_karakter, Wq/Wk/Wv, Wo, Wff1, Wff2) di-decay,
+// bias / LayerNorm / emb_posisi tidak.
+inline void gk_adam_siapkan(GpuModel& m, double wd) {
+    std::vector<GkSegAdam> seg;
+    auto tambah = [&](GpuParam& p, double w) { seg.push_back({p.val, p.grad, p.m, p.akum, p.size, w}); };
+    seg.push_back({m.emb_karakter.val, m.emb_karakter.grad, m.emb_karakter.m, m.emb_karakter.akum, m.emb_karakter.size, wd});
+    tambah(m.emb_posisi, 0); tambah(m.ln_akhir_g, 0); tambah(m.ln_akhir_b, 0); tambah(m.b_out, 0);
+    for (auto& blk : m.blocks) {
+        for (auto& p : blk.Wq) tambah(p, wd);
+        for (auto& p : blk.Wk) tambah(p, wd);
+        for (auto& p : blk.Wv) tambah(p, wd);
+        tambah(blk.Wo, wd); tambah(blk.Wff1, wd); tambah(blk.Wff2, wd);
+        tambah(blk.ln1_g, 0); tambah(blk.ln1_b, 0); tambah(blk.ln2_g, 0); tambah(blk.ln2_b, 0);
+        tambah(blk.bff1, 0); tambah(blk.bff2, 0);
+    }
+    std::vector<int2> pot;
+    for (int i = 0; i < (int)seg.size(); ++i)
+        for (int a = 0; a < seg[i].n; a += GK_ADAM_POTONG) pot.push_back(make_int2(i, a));
+    if (m.d_seg_adam) { cudaFree(m.d_seg_adam); cudaFree(m.d_potong_adam); }
+    CUDA_CHECK(cudaMalloc(&m.d_seg_adam, sizeof(GkSegAdam) * seg.size()));
+    CUDA_CHECK(cudaMalloc(&m.d_potong_adam, sizeof(int2) * pot.size()));
+    CUDA_CHECK(cudaMemcpy(m.d_seg_adam, seg.data(), sizeof(GkSegAdam) * seg.size(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(m.d_potong_adam, pot.data(), sizeof(int2) * pot.size(), cudaMemcpyHostToDevice));
+    m.n_potong_adam = (int)pot.size(); m.n_blok_adam = (int)m.blocks.size(); m.wd_adam = wd;
+}
+#endif
 inline void gpu_adam_step_model(GpuModel& m, double lr, int langkah_t, double wd = 0.0) {
+#if defined(GK_SIMPAN_F32) && !defined(GK_ADAM_PER_PARAM)   // GK_ADAM_PER_PARAM: jalur lama, hanya utk uji_adam.cu
+    // wd tertanam di tabel -> bangun ulang juga bila wd berubah (praktiknya tetap sepanjang run).
+    if (m.n_blok_adam != (int)m.blocks.size() || wd != m.wd_adam) gk_adam_siapkan(m, wd);
+    const double b1 = 0.9, b2 = 0.999, eps = 1e-8;
+    const double kb1 = 1.0 - std::pow(b1, langkah_t), kb2 = 1.0 - std::pow(b2, langkah_t);
+    gk_adam_lebur<<<m.n_potong_adam, 256>>>(m.d_seg_adam, m.d_potong_adam, (gk_adam_t)lr, (gk_adam_t)b1, (gk_adam_t)b2,
+                                            (gk_adam_t)eps, (gk_adam_t)kb1, (gk_adam_t)kb2);
+    return;
+#endif
     // emb_karakter DI-decay: dia matriks bobot, dan sesudah weight tying dia
     // merangkap proyeksi keluaran -- parameter terbesar sekaligus paling rawan
     // menghafal (78% anggaran model ada di sini).

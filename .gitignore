@@ -25,6 +25,7 @@
 !/engine_gpu/bench_langkah.cu
 !/engine_gpu/uji_presisi.cu
 !/engine_gpu/uji_mm.cu
+!/engine_gpu/uji_adam.cu
 
 # --- tokenizer BPE ---
 !/tokenizer/
