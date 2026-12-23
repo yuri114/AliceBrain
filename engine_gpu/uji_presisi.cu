@@ -14,12 +14,15 @@ static void tulis(std::ofstream& o, const std::string& nama, const std::vector<d
     o.write((const char*)&n, 4); o.write(nama.data(), n); o.write((const char*)&k, 8);
     o.write((const char*)v.data(), 8 * k);
 }
+// K4 (GK_TUNDA): gpu_scale_all_grad tak lagi menyentuh gradien (skala ditunda ke Adam) -> skala diterapkan di sini saat dump.
+// Skala uji = 1/NA (pangkat dua utk NA=16), jadi hasilnya identik dgn penskalaan di tempat versi lama.
+static double g_skala = 1.0;
 static std::vector<double> ambil_f(const float* d, int n) {
     std::vector<float> f(n); CUDA_CHECK(cudaMemcpy(f.data(), d, 4 * n, cudaMemcpyDeviceToHost));
-    return std::vector<double>(f.begin(), f.end());
+    std::vector<double> v(f.begin(), f.end()); if (g_skala != 1.0) for (auto& x : v) x *= g_skala; return v;
 }
 static std::vector<double> ambil_d(const gk_r* d, int n) {   // gk_r: double bawaan, float dgn GK_SIMPAN_F32
-    std::vector<double> f(n); gk_unduh(f.data(), d, n); return f;
+    std::vector<double> f(n); gk_unduh(f.data(), d, n); if (g_skala != 1.0) for (auto& x : f) x *= g_skala; return f;
 }
 
 int main(int argc, char** argv) {
@@ -47,6 +50,9 @@ int main(int argc, char** argv) {
         const float loss = gpu_forward_batch(m, in.data(), tg.data(), NA);
         gpu_backward(m, true);
         gpu_scale_all_grad(m, 1.0 / NA);
+#ifdef GK_TUNDA
+        g_skala = m.skala_tunda; m.skala_tunda = 1.0;
+#endif
         const std::string p = "b" + std::to_string(b) + "/";
         tulis(o, p + "loss", {(double)loss / (NA * T)});
         tulis(o, p + "emb_karakter", ambil_d(m.emb_karakter.grad, m.emb_karakter.size));

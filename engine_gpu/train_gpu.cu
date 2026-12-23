@@ -70,7 +70,12 @@ constexpr double MAX_GRAD_NORM = 200.0;
 // DICATAT tiap langkah; sebarannya dicetak di akhir epoch. Tanpa flag = ambang 200 persis seperti sebelumnya.
 static double g_ambang_clip = MAX_GRAD_NORM;
 static std::vector<double> g_norma;
+#ifdef GK_TUNDA
+// K4 (23 Des 2026): clip & pencatatan norma di device tanpa sinkronisasi; norma ditarik ke g_norma di akhir epoch.
+static void clip_catat(GpuModel& model) { gpu_clip_grad_norm_tunda(model, g_ambang_clip); }
+#else
 static void clip_catat(GpuModel& model) { g_norma.push_back(gpu_clip_grad_norm(model, g_ambang_clip)); }
+#endif
 static void cetak_norma() {
     if (g_norma.empty()) return;
     std::vector<double> s = g_norma;
@@ -145,6 +150,13 @@ double latih_satu_epoch_gpu(GpuModel& model, int seq_len, std::vector<int>& trai
         // diverifikasi di engine_gpu/test_batch_setara.cu (selisih ~5e-7, orde derau atomicAdd).
         // Beda dinamika dari batch=1: langkah optimizer per epoch jadi 1/batch -- lr perlu disetel.
         std::vector<int> buf_in(static_cast<size_t>(batch) * seq_len), buf_tg(static_cast<size_t>(batch) * seq_len);
+#ifdef GK_TUNDA
+        // K4: loss dijumlah di device; host membacanya hanya di titik simpan & akhir epoch (total_loss tetap = loss_awal).
+        gpu_loss_tunda_mulai(model);
+        auto loss_kini = [&] { return total_loss + gpu_loss_tunda_ambil(model); };
+#else
+        auto loss_kini = [&] { return total_loss; };
+#endif
         for (size_t mulai = static_cast<size_t>(chunk_mulai); mulai < urutan_chunk.size(); mulai += batch) {
             size_t selesai = std::min(urutan_chunk.size(), mulai + static_cast<size_t>(batch));
             int k_aktual = static_cast<int>(selesai - mulai);
@@ -172,8 +184,11 @@ double latih_satu_epoch_gpu(GpuModel& model, int seq_len, std::vector<int>& trai
             // Titik simpan selalu di batas batch, jadi resume dengan batch yang SAMA
             // mengelompokkan chunk persis seperti run yang tidak terputus.
             if (selesai / SIMPAN_TIAP_CHUNK > mulai / SIMPAN_TIAP_CHUNK)
-                simpan_titik(static_cast<int>(selesai), total_loss, total_token);
+                simpan_titik(static_cast<int>(selesai), loss_kini(), total_token);
         }
+#ifdef GK_TUNDA
+        total_loss += gpu_loss_tunda_selesai(model);
+#endif
     } else {
         for (size_t mulai = static_cast<size_t>(chunk_mulai); mulai < urutan_chunk.size(); mulai += BATCH_K) {
             size_t selesai = std::min(urutan_chunk.size(), mulai + static_cast<size_t>(BATCH_K));
@@ -202,6 +217,9 @@ double latih_satu_epoch_gpu(GpuModel& model, int seq_len, std::vector<int>& trai
                 simpan_titik(static_cast<int>(selesai), total_loss, total_token);
         }
     }
+#ifdef GK_TUNDA
+    { auto v = gpu_ambil_norma(model); g_norma.insert(g_norma.end(), v.begin(), v.end()); }
+#endif
     return total_loss / total_token;
 }
 

@@ -145,7 +145,11 @@ int main(int argc, char** argv) {
             gpu_skala_dlogits_baris(m, skala.data());
             gpu_backward(m, true);
             gpu_scale_all_grad(m, 1.0 / k);
+            #ifdef GK_TUNDA
+            gpu_clip_grad_norm_tunda(m, MAX_GRAD_NORM);   // K4: tanpa sinkronisasi (normanya memang tak dipakai di sini)
+#else
             gpu_clip_grad_norm(m, MAX_GRAD_NORM);
+#endif
             gpu_adam_step_model(m, lr_cosine_dengan_warmup(LR, g, std::min(WARMUP_STEPS, total / 10 + 1), total), g + 1, WD);
             ++g;
         }

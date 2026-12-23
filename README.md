@@ -83,8 +83,10 @@ Kemajuan langkah 2: kernel matmul baru sudah lolos uji ketepatan (galat ≤ 1,6e
 Penyimpanan float untuk bobot induk, state optimizer, embedding, dan aliran residual (sakelar `-DGK_SIMPAN_F32`) juga
 sudah ditulis: VRAM training turun 1.026 → 716 MiB (−30%) dengan loss uji kecil yang sama (val 3,925 di kedua mode). Format
 checkpoint tidak berubah. Kepala keluaran kini juga lewat kernel matmul baru. Adam kini satu kernel dengan aritmetika float
-(dulu double, 5,8 → 0,85 ms). Paket sejauh ini: **52 → 35 ms per langkah (1,48×) dan VRAM 1.026 → 732 MiB (−29%)**, galat gradien tetap sekitar 1e-6. Semuanya belum dipakai produksi
-sampai seluruh paket langkah 2 lolos validasi.
+(dulu double, 5,8 → 0,85 ms). Sinkronisasi CPU–GPU per langkah juga dipangkas: skala gradien dan faktor clip diterapkan
+langsung di Adam, loss dan norma gradien ditampung di GPU dan dibaca sekali per epoch. Paket langkah 2 kini lengkap:
+**52 → 35 ms per langkah (1,51×) dan VRAM 1.026 → 734 MiB (−29%)**, galat gradien tetap sekitar 1e-6, uji kecil
+(pretraining, jeda-lanjut, SFT) sama dengan engine sebelumnya. Belum dipakai produksi sampai paket ini lolos validasi penuh.
 
 Catatan: menurunkan presisi pernah kalah di model 1,1 juta parameter (Agustus 2026). Validasi sekarang di 9 juta
 parameter sejauh ini setara, tapi langkah yang menyentuh bobot induk dan embedding tetap diawasi paling ketat.

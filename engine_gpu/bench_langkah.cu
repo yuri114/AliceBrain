@@ -39,7 +39,11 @@ int main(int argc, char** argv) {
         if (w) { cudaDeviceSynchronize(); }
         auto a2 = Jam::now();
         gpu_scale_all_grad(m, 1.0 / B);
+#ifdef GK_TUNDA
+        gpu_clip_grad_norm_tunda(m, 200.0);   // K4: sama dgn train_gpu.cu (tanpa sinkronisasi)
+#else
         gpu_clip_grad_norm(m, 200.0);
+#endif
         if (w) { cudaDeviceSynchronize(); }
         auto a3 = Jam::now();
         gpu_adam_step_model(m, 8e-4, ++t, 0.01);
@@ -48,6 +52,9 @@ int main(int argc, char** argv) {
         if (w) { w[0] += ms(a0, a1); w[1] += ms(a1, a2); w[2] += ms(a2, a3); w[3] += ms(a3, a4); }
     };
     isi();
+#ifdef GK_TUNDA
+    gpu_loss_tunda_mulai(m);   // K4: loss dijumlah di device seperti train_gpu.cu
+#endif
     for (int i = 0; i < 20; ++i) langkah(nullptr);   // pemanasan
     cudaDeviceSynchronize();
     auto s0 = Jam::now();

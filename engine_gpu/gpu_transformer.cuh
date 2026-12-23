@@ -17,6 +17,7 @@
 #include <cmath>
 #include <iostream>
 #include <cstdlib>
+#include <cstring>
 
 // ============================================================================
 // GpuParam -- parameter TERLATIH (val + grad + akumulasi adagrad, semua persisten).
@@ -425,6 +426,7 @@ inline void block_adam_step(GpuBlock& blk, double lr, int langkah_t, double wd =
 }
 
 #ifdef GK_SIMPAN_F32
+constexpr int GK_NORMA_LOG_KAP = 1 << 18;   // 262.144 langkah (2 MB); bila penuh, ditumpahkan ke host sekali
 // ============================================================================
 // K3 (23 Des 2026): Adam TERLEBUR -- satu peluncuran untuk SEMUA parameter (dulu ~89 peluncuran per langkah). Tabel segmen
 // (w, g, m, v, n, wd) dibangun sekali dan dibangun ulang bila jumlah blok berubah (growing). Tiap blok CUDA memegang satu
@@ -439,14 +441,18 @@ typedef double gk_adam_t;
 #else
 typedef float gk_adam_t;
 #endif
+// K4: `skala` (host) x *klip (device, nullptr = 1) = faktor gradien yang DITUNDA (rata-rata batch 1/k & clip) -- gradien tak lagi
+// diskalakan di tempat oleh ~89 peluncuran per tahap.
 __global__ void gk_adam_lebur(const GkSegAdam* __restrict__ seg, const int2* __restrict__ potong, gk_adam_t lr, gk_adam_t b1,
-                              gk_adam_t b2, gk_adam_t eps, gk_adam_t kb1, gk_adam_t kb2) {
+                              gk_adam_t b2, gk_adam_t eps, gk_adam_t kb1, gk_adam_t kb2,
+                              gk_adam_t skala = 1, const float* __restrict__ klip = nullptr) {
     const int2 pc = potong[blockIdx.x];
     const GkSegAdam s = seg[pc.x];
     const int akhir = min(s.n, pc.y + GK_ADAM_POTONG);
     const gk_adam_t wd = static_cast<gk_adam_t>(s.wd);
+    const gk_adam_t fg = klip ? skala * static_cast<gk_adam_t>(*klip) : skala;
     for (int i = pc.y + threadIdx.x; i < akhir; i += blockDim.x) {
-        const gk_adam_t g = static_cast<gk_adam_t>(s.g[i]);
+        const gk_adam_t g = static_cast<gk_adam_t>(s.g[i]) * fg;
         const gk_adam_t mm = b1 * static_cast<gk_adam_t>(s.m[i]) + (static_cast<gk_adam_t>(1) - b1) * g;
         const gk_adam_t vv = b2 * static_cast<gk_adam_t>(s.v[i]) + (static_cast<gk_adam_t>(1) - b2) * g * g;
         s.m[i] = static_cast<float>(mm);
@@ -457,6 +463,30 @@ __global__ void gk_adam_lebur(const GkSegAdam* __restrict__ seg, const int2* __r
         s.w[i] = static_cast<float>(w);
     }
 }
+// Jumlah kuadrat SEMUA gradien dlm satu peluncuran (tabel segmen yang sama). Urutan atomicAdd antar-blok bebas, sama seperti
+// gk_sumsq_* lama (bukan sumber variasi baru).
+__global__ void gk_sumsq_lebur(const GkSegAdam* __restrict__ seg, const int2* __restrict__ potong, double* total) {
+    __shared__ double sh[256];
+    const int2 pc = potong[blockIdx.x];
+    const GkSegAdam s = seg[pc.x];
+    const int akhir = min(s.n, pc.y + GK_ADAM_POTONG);
+    double a = 0.0;
+    for (int i = pc.y + threadIdx.x; i < akhir; i += blockDim.x) { const double v = s.g[i]; a += v * v; }
+    sh[threadIdx.x] = a;
+    __syncthreads();
+    for (int l = 128; l > 0; l >>= 1) { if (threadIdx.x < l) sh[threadIdx.x] += sh[threadIdx.x + l]; __syncthreads(); }
+    if (threadIdx.x == 0) atomicAdd(total, sh[0]);
+}
+// Norma = sqrt(sumsq) x skala tunda; faktor clip ditulis ke device, norma ke log device (dibaca host di akhir epoch).
+__global__ void gk_klip_tunda(const double* sumsq, double skala, double max_norm, float* klip, double* log, int idx) {
+    const double norma = sqrt(*sumsq) * skala;
+    *klip = static_cast<float>((norma > max_norm && norma > 0.0) ? max_norm / norma : 1.0);
+    if (log) log[idx] = norma;
+}
+__global__ void gk_tambah_loss(const float* loss, double* total) { *total += static_cast<double>(*loss); }
+#if !defined(GK_ADAM_PER_PARAM)
+#define GK_TUNDA 1   // K4 aktif: skala gradien ditunda, clip di device, loss & norma ditampung di device
+#endif
 #endif
 
 // ============================================================================
@@ -501,6 +531,12 @@ struct GpuModel {
     float* d_skala_baris = nullptr;  // pengali dlogits per baris (gpu_skala_dlogits_baris)
 #ifdef GK_SIMPAN_F32
     GkSegAdam* d_seg_adam = nullptr; int2* d_potong_adam = nullptr; int n_potong_adam = 0; int n_blok_adam = -1; double wd_adam = -1.0;   // K3
+    // K4: skala gradien tertunda (host), faktor clip (device) + apakah clip dipanggil sejak Adam terakhir, log norma device,
+    // akumulator loss device, staging token ber-pinned (cincin 4 slot + event).
+    double skala_tunda = 1.0; float* d_klip = nullptr; bool klip_aktif = false;
+    double* d_norma_log = nullptr; int n_norma_log = 0; std::vector<double> norma_luap;
+    double* d_loss_total = nullptr; bool loss_tunda = false;
+    int* h_token_pin = nullptr; cudaEvent_t ev_token[4] = {}; int slot_token = 0;
 #endif
 };
 
@@ -544,6 +580,13 @@ inline GpuModel buat_gpu_model(const ModelConfig& cfg, int batch = 1) {
     CUDA_CHECK(cudaMalloc(&m.d_bobot, sizeof(float) * R));
     CUDA_CHECK(cudaMalloc(&m.d_loss_baris, sizeof(float) * R));
     CUDA_CHECK(cudaMalloc(&m.d_skala_baris, sizeof(float) * R));
+#ifdef GK_SIMPAN_F32
+    CUDA_CHECK(cudaMalloc(&m.d_klip, sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&m.d_norma_log, sizeof(double) * GK_NORMA_LOG_KAP));
+    CUDA_CHECK(cudaMalloc(&m.d_loss_total, sizeof(double)));
+    CUDA_CHECK(cudaMallocHost(&m.h_token_pin, sizeof(int) * 2 * R * 4));
+    for (auto& e : m.ev_token) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+#endif
     return m;
 }
 
@@ -562,7 +605,51 @@ inline void gpu_reinit_readout(GpuModel& m, const TensorPtr& ln_g, const TensorP
 // Gradient clipping norma-global -- pola standar (bukan soal presisi, soal
 // stabilitas): hitung norma L2 gradient SEMUA parameter jadi satu, kalau
 // lebih besar dari max_norm, skalakan SEMUA gradient turun proporsional.
+#ifdef GK_SIMPAN_F32
+inline void gk_adam_siapkan(GpuModel& m, double wd);
+inline void gk_pastikan_tabel(GpuModel& m) {
+    if (m.n_blok_adam != (int)m.blocks.size()) gk_adam_siapkan(m, m.wd_adam < 0 ? 0.0 : m.wd_adam);
+}
+#endif
+#ifdef GK_TUNDA
+// K4: norma dari gradien MENTAH x skala tunda, satu peluncuran, tanpa cudaMalloc/cudaFree per langkah.
+inline void gk_sumsq_semua(GpuModel& m) {
+    gk_pastikan_tabel(m);
+    CUDA_CHECK(cudaMemsetAsync(m.d_sumsq, 0, sizeof(double)));
+    gk_sumsq_lebur<<<m.n_potong_adam, 256>>>(m.d_seg_adam, m.d_potong_adam, m.d_sumsq);
+}
+// Versi TANPA sinkronisasi: faktor clip dihitung & disimpan di device, norma dicatat di log device. Ambil dgn gpu_ambil_norma.
+inline void gpu_clip_grad_norm_tunda(GpuModel& m, double max_norm) {
+    gk_sumsq_semua(m);
+    if (m.n_norma_log == GK_NORMA_LOG_KAP) {   // tumpah ke host (sekali per 262rb langkah)
+        std::vector<double> t(GK_NORMA_LOG_KAP);
+        CUDA_CHECK(cudaMemcpy(t.data(), m.d_norma_log, sizeof(double) * GK_NORMA_LOG_KAP, cudaMemcpyDeviceToHost));
+        m.norma_luap.insert(m.norma_luap.end(), t.begin(), t.end()); m.n_norma_log = 0;
+    }
+    gk_klip_tunda<<<1, 1>>>(m.d_sumsq, m.skala_tunda, max_norm, m.d_klip, m.d_norma_log, m.n_norma_log++);
+    m.klip_aktif = true;
+}
+// Semua norma sejak panggilan terakhir (urutan langkah), lalu log dikosongkan.
+inline std::vector<double> gpu_ambil_norma(GpuModel& m) {
+    std::vector<double> v = m.norma_luap, t(m.n_norma_log);
+    if (m.n_norma_log) CUDA_CHECK(cudaMemcpy(t.data(), m.d_norma_log, sizeof(double) * m.n_norma_log, cudaMemcpyDeviceToHost));
+    v.insert(v.end(), t.begin(), t.end());
+    m.norma_luap.clear(); m.n_norma_log = 0;
+    return v;
+}
+// Loss tertunda: selama aktif, gpu_forward_batch (tanpa loss_baris) menambah loss ke akumulator device & mengembalikan 0.
+inline void gpu_loss_tunda_mulai(GpuModel& m) { CUDA_CHECK(cudaMemset(m.d_loss_total, 0, sizeof(double))); m.loss_tunda = true; }
+inline double gpu_loss_tunda_ambil(GpuModel& m) {
+    double t; CUDA_CHECK(cudaMemcpy(&t, m.d_loss_total, sizeof(double), cudaMemcpyDeviceToHost)); return t;
+}
+inline double gpu_loss_tunda_selesai(GpuModel& m) { const double t = gpu_loss_tunda_ambil(m); m.loss_tunda = false; return t; }
+#endif
 inline double gpu_grad_norm(GpuModel& m) {
+#ifdef GK_TUNDA
+    gk_sumsq_semua(m);
+    double t; CUDA_CHECK(cudaMemcpy(&t, m.d_sumsq, sizeof(double), cudaMemcpyDeviceToHost));
+    return std::sqrt(t) * m.skala_tunda;
+#endif
     double* d_total; CUDA_CHECK(cudaMalloc(&d_total, sizeof(double)));
     CUDA_CHECK(cudaMemset(d_total, 0, sizeof(double)));
     gpu_sumsq_d(m.emb_karakter.grad, d_total, m.emb_karakter.size);
@@ -656,6 +743,15 @@ inline void gpu_clip_grad_norm_device(GpuModel& m, double max_norm) {
 // kenapa versi "tanpa sinkronisasi" justru lebih lambat di mesin ini.
 // Mengembalikan norma SEBELUM dipangkas (3 Nov 2026, audit: ambang 200 tak pernah diperiksa sejak d_model 96 batch 1).
 inline double gpu_clip_grad_norm(GpuModel& m, double max_norm) {
+#ifdef GK_TUNDA
+    {   // versi bersinkronisasi (mengembalikan norma): faktor clip tetap diterapkan lewat Adam
+        const double norma = gpu_grad_norm(m);
+        const float f = static_cast<float>((norma > max_norm && norma > 0.0) ? max_norm / norma : 1.0);
+        CUDA_CHECK(cudaMemcpy(m.d_klip, &f, sizeof(float), cudaMemcpyHostToDevice));
+        m.klip_aktif = true;
+        return norma;
+    }
+#endif
     double norm = gpu_grad_norm(m);
     if (norm <= max_norm || norm == 0.0) return norm;
     double skala_d = max_norm / norm;
@@ -684,6 +780,10 @@ inline double gpu_clip_grad_norm(GpuModel& m, double max_norm) {
 // Skala SEMUA gradient tanpa syarat (beda dari clip -- ini buat RATA-RATAKAN
 // gradient accumulation, dipanggil SEKALI per grup batch, skala = 1/K).
 inline void gpu_scale_all_grad(GpuModel& m, double skala_d) {
+#ifdef GK_TUNDA
+    m.skala_tunda *= skala_d;   // K4: diterapkan di Adam (dan di norma), tanpa menyentuh gradien
+    return;
+#endif
     float skala_f = static_cast<float>(skala_d);
     gpu_scale_inplace_d(m.emb_karakter.grad, skala_d, m.emb_karakter.size);
     gpu_scale_inplace_f(m.emb_posisi.grad, skala_f, m.emb_posisi.size);
@@ -752,8 +852,15 @@ inline void gpu_adam_step_model(GpuModel& m, double lr, int langkah_t, double wd
     if (m.n_blok_adam != (int)m.blocks.size() || wd != m.wd_adam) gk_adam_siapkan(m, wd);
     const double b1 = 0.9, b2 = 0.999, eps = 1e-8;
     const double kb1 = 1.0 - std::pow(b1, langkah_t), kb2 = 1.0 - std::pow(b2, langkah_t);
+#ifdef GK_TUNDA
+    gk_adam_lebur<<<m.n_potong_adam, 256>>>(m.d_seg_adam, m.d_potong_adam, (gk_adam_t)lr, (gk_adam_t)b1, (gk_adam_t)b2,
+                                            (gk_adam_t)eps, (gk_adam_t)kb1, (gk_adam_t)kb2,
+                                            (gk_adam_t)m.skala_tunda, m.klip_aktif ? m.d_klip : nullptr);
+    m.skala_tunda = 1.0; m.klip_aktif = false;
+#else
     gk_adam_lebur<<<m.n_potong_adam, 256>>>(m.d_seg_adam, m.d_potong_adam, (gk_adam_t)lr, (gk_adam_t)b1, (gk_adam_t)b2,
                                             (gk_adam_t)eps, (gk_adam_t)kb1, (gk_adam_t)kb2);
+#endif
     return;
 #endif
     // emb_karakter DI-decay: dia matriks bobot, dan sesudah weight tying dia
@@ -778,8 +885,21 @@ inline float gpu_forward_batch(GpuModel& m, const int* token_id, const int* targ
     if (n_seq < 1 || n_seq > m.batch) { std::cerr << "gpu_forward_batch: n_seq " << n_seq << " di luar kapasitas " << m.batch << "\n"; std::exit(1); }
     int R = n_seq * m.seq_len, d_model = m.d_model;
     m.n_aktif = n_seq;
+#ifdef GK_TUNDA
+    {   // K4: salin lewat slot pinned + cudaMemcpyAsync -> CPU tak menunggu GPU menghabiskan langkah sebelumnya.
+        const int slot = m.slot_token; m.slot_token = (slot + 1) % 4;
+        const int kap = m.batch * m.seq_len;
+        int* h = m.h_token_pin + (size_t)slot * 2 * kap;
+        CUDA_CHECK(cudaEventSynchronize(m.ev_token[slot]));   // slot ini sudah selesai disalin 4 langkah lalu
+        std::memcpy(h, token_id, sizeof(int) * R); std::memcpy(h + kap, target_id, sizeof(int) * R);
+        CUDA_CHECK(cudaMemcpyAsync(m.d_token, h, sizeof(int) * R, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpyAsync(m.d_target, h + kap, sizeof(int) * R, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaEventRecord(m.ev_token[slot]));
+    }
+#else
     CUDA_CHECK(cudaMemcpy(m.d_token, token_id, sizeof(int) * R, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(m.d_target, target_id, sizeof(int) * R, cudaMemcpyHostToDevice));
+#endif
     if (bobot) CUDA_CHECK(cudaMemcpy(m.d_bobot, bobot, sizeof(float) * R, cudaMemcpyHostToDevice));
 
     gpu_embed_forward_tied_rows(m.emb_karakter.val, m.emb_posisi.val, m.d_token, m.X0.val, R, m.seq_len, d_model);
@@ -799,6 +919,9 @@ inline float gpu_forward_batch(GpuModel& m, const int* token_id, const int* targ
     gpu_ce_lebur(m.logits.val, m.d_target, m.logits.grad, m.loss_scalar, R, m.vocab_size, bobot ? m.d_bobot : nullptr,
                  loss_baris ? m.d_loss_baris : nullptr);
 
+#ifdef GK_TUNDA
+    if (m.loss_tunda && !loss_baris) { gk_tambah_loss<<<1, 1>>>(m.loss_scalar, m.d_loss_total); return 0.0f; }
+#endif
     float loss_host;
     CUDA_CHECK(cudaMemcpy(&loss_host, m.loss_scalar, sizeof(float), cudaMemcpyDeviceToHost));
     if (loss_baris) CUDA_CHECK(cudaMemcpy(loss_baris, m.d_loss_baris, sizeof(float) * R, cudaMemcpyDeviceToHost));

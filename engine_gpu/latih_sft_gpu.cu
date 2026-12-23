@@ -343,7 +343,11 @@ int main(int argc, char** argv) {
             st.tok_akum += n_tok;
             gpu_backward(m, true);
             gpu_scale_all_grad(m, 1.0 / k);
+            #ifdef GK_TUNDA
+            gpu_clip_grad_norm_tunda(m, MAX_GRAD_NORM);   // K4: tanpa sinkronisasi (normanya memang tak dipakai di sini)
+#else
             gpu_clip_grad_norm(m, MAX_GRAD_NORM);
+#endif
             gpu_adam_step_model(m, lr, st.langkah_global + 1, WD);
             ++st.langkah_global;
             st.langkah_epoch = s + 1;
