@@ -102,12 +102,24 @@ __global__ void gk_tambah_bias_baris(float* c, const float* bias, int m, int n) 
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < m * n) c[idx] = c[idx] + bias[idx % n];
 }
+// K2 (23 Des 2026): dgn simpanan float (GK_SIMPAN_F32) + matmul FP32, kepala keluaran = tiga matmul biasa lewat
+// gpu_mm_df64 (kernel v2 bila -DGK_MM_V2). x [m x k] = X_norm_akhir, emb [n x k] = emb_karakter (n = vocab), dc [m x n].
+#if defined(GK_SIMPAN_F32) && defined(GK_MM_F32)
+#define GK_KEPALA_MM 1
+inline void gpu_kepala_bwd_mm(const float* x, const float* emb, const float* dc, float* dx, float* demb, int m, int k, int n) {
+    gpu_mm_df64(dc, n, 1, 0, emb, k, 1, 0, dx, 0, m, k, n, 1, true);    // dx[m x k]   += dc[m x n] emb[n x k]
+    gpu_mm_df64(dc, 1, n, 0, x, k, 1, 0, demb, 0, n, k, m, 1, true);    // demb[n x k] += dc^T[n x m] x[m x k]
+}
+#endif
 // Proyeksi tied + bias dalam satu kernel (jalur df64). Dengan -DGK_TIED_DOUBLE: kernel lama + add.
 inline void gpu_matmul_tied_forward_bias(const gk_r* x, const gk_r* emb, const float* bias,
                                          float* c, int m, int k, int n) {
     GK_JAM("kepala fwd");
 #if defined(GK_NAIF) || defined(GK_TIED_DOUBLE)
     gpu_matmul_tied_forward(x, emb, c, m, k, n);
+    gk_tambah_bias_baris<<<gk_grid1d(m * n, 256), 256>>>(c, bias, m, n);
+#elif defined(GK_KEPALA_MM)
+    gpu_mm_df64(x, k, 1, 0, emb, 1, k, 0, c, 0, m, n, k, 1, false);      // c[m x n] = x[m x k] emb^T
     gk_tambah_bias_baris<<<gk_grid1d(m * n, 256), 256>>>(c, bias, m, n);
 #else
     dim3 block(GK_TS, GK_TS);

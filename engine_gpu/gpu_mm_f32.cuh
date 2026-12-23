@@ -133,6 +133,13 @@ inline void gpu_mm_f32_v2(int k, const float* a, int sa_i, int sa_q, long long s
     const int SASARAN = 60;                     // ~2 blok 256 thread per SM di 30 SM
     int S = 1;
     if (ubin < SASARAN && K >= 256) S = std::max(1, std::min({(int)((SASARAN + ubin - 1) / ubin), K / 128, 16}));
+    // Batas panjang reduksi FP32 per potongan (K2, 23 Des 2026): kepala dx punya K = vocab 8000; tanpa batas ini v2 memotong
+    // jadi 3 x ~2700 suku dan galat gradien ln_akhir naik 1e-6 -> 4e-5. Potongan <= GK_MM_K_POTONG menyamai jalur tervalidasi
+    // (16 x 500). Parsial tetap double, reduksi berurutan -> deterministik.
+#ifndef GK_MM_K_POTONG
+#define GK_MM_K_POTONG 512
+#endif
+    S = std::max(S, std::min(16, (K + GK_MM_K_POTONG - 1) / GK_MM_K_POTONG));
     double* parsial = (S > 1) ? gk_ruang_parsial((size_t)S * m * n * batch) : nullptr;
     dim3 grid((n + g.bn - 1) / g.bn, (m + g.bm - 1) / g.bm, batch * S);
 #define GK_LUNCUR(BM_, BN_, BK_, TM_, TN_) \

@@ -482,7 +482,9 @@ inline GpuModel buat_gpu_model(const ModelConfig& cfg, int batch = 1) {
     CUDA_CHECK(cudaMalloc(&m.mask, sizeof(float) * cfg.seq_len * cfg.seq_len));
     gpu_buat_causal_mask(m.mask, cfg.seq_len);
 
+#if !(defined(GK_SIMPAN_F32) && defined(GK_MM_F32))   // kepala lewat matmul biasa (K2) tak butuh ruang kerja ini
     CUDA_CHECK(cudaMalloc(&m.dx_parsial, sizeof(gk_r) * SPLIT_J * R * cfg.d_model));
+#endif
     CUDA_CHECK(cudaMalloc(&m.d_sumsq, sizeof(double)));
     CUDA_CHECK(cudaMalloc(&m.d_skala_d, sizeof(double)));
     CUDA_CHECK(cudaMalloc(&m.d_skala_f, sizeof(float)));

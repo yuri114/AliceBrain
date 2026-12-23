@@ -1389,10 +1389,19 @@ inline void gpu_matmul_tied_forward(const gk_r* x, const gk_r* emb, float* c, in
     gk_tied_fwd_df64<<<gk_grid_ub(m, n), block>>>(x, emb, c, m, k, n);
 #endif
 }
+#if defined(GK_SIMPAN_F32) && defined(GK_MM_F32)
+// K2 (23 Des 2026): definisi di gpu_kepala_lebur.cuh (sesudah gpu_mm_df64.cuh); dx_parsial tak dipakai.
+inline void gpu_kepala_bwd_mm(const float* x, const float* emb, const float* dc, float* dx, float* demb, int m, int k, int n);
+#endif
 inline void gpu_matmul_tied_backward(const gk_r* x, const gk_r* emb, const float* dc,
                                       gk_r* dx, gk_r* demb, gk_r* dx_parsial,
                                       int m, int k, int n) {
     GK_JAM("kepala bwd (dx+demb)");
+#if defined(GK_SIMPAN_F32) && defined(GK_MM_F32)
+    (void)dx_parsial;
+    gpu_kepala_bwd_mm(x, emb, dc, dx, demb, m, k, n);
+    return;
+#endif
     dim3 block(16, 16);
 #if defined(GK_NAIF) || defined(GK_TIED_DOUBLE)
     dim3 grid_dx = gk_grid2d(m, k, block);

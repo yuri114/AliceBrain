@@ -82,7 +82,9 @@ Kemajuan langkah 2: kernel matmul baru sudah lolos uji ketepatan (galat ≤ 1,6e
 53 → 44 ms (1,21×). Profil sesudahnya: kepala keluaran 31% waktu, matmul blok ~57%, atensi ~10%, Adam ~12%.
 Penyimpanan float untuk bobot induk, state optimizer, embedding, dan aliran residual (sakelar `-DGK_SIMPAN_F32`) juga
 sudah ditulis: VRAM training turun 1.026 → 716 MiB (−30%) dengan loss uji kecil yang sama (val 3,925 di kedua mode). Format
-checkpoint tidak berubah. Keduanya belum dipakai produksi sampai seluruh paket langkah 2 lolos validasi.
+checkpoint tidak berubah. Kepala keluaran kini juga lewat kernel matmul baru. Paket sejauh ini: **52 → 40 ms per
+langkah (1,32×) dan VRAM 1.026 → 732 MiB (−29%)**, galat gradien tetap sekitar 1e-6. Semuanya belum dipakai produksi
+sampai seluruh paket langkah 2 lolos validasi.
 
 Catatan: menurunkan presisi pernah kalah di model 1,1 juta parameter (Agustus 2026). Validasi sekarang di 9 juta
 parameter sejauh ini setara, tapi langkah yang menyentuh bobot induk dan embedding tetap diawasi paling ketat.
