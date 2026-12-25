@@ -118,8 +118,9 @@ Paket 2 (25 Des 2026) memangkas lagi waktu dan memori tanpa mengubah numerik: ha
 320 tensor gradien identik, sama persis dengan dua run paket 1 yang dibandingkan satu sama lain; sisanya memakai penjumlahan atomik
 sejak dulu). Uji pendek dengan program sungguhan memberi angka loss, skor, dan akurasi DPO yang sama. **Langkah training 34,5 →
 24,4 ms dan VRAM 624 → 440 MiB.** Sejak 25 Des malam produksi juga menyimpan parsial split-K sebagai float
-(`-DGK_PARSIAL_F32`, tetap identik bit): −1,1 ms dan −26 MiB lagi, jadi sekitar 22,9 ms dan 414 MiB. Paket 3 (ditambah LayerNorm float, mengubah numerik, ~21,8 ms per langkah) sudah
-dipra-registrasi dan menunggu run validasi penuh. Sisa terbesar: matmul ~75% waktu (matmul besar sudah 5,5 dari 6,4 TFLOPS cuBLAS), sehingga
+(`-DGK_PARSIAL_F32`, tetap identik bit): −1,1 ms dan −26 MiB lagi, jadi sekitar 22,9 ms dan 414 MiB. Paket 3 (ditambah LayerNorm float, mengubah numerik, ~21,8 ms per langkah) lolos
+run validasi penuh 26 Des: **SETARA** dengan acuan FP64 dan p1 (val pretraining 2,6084 vs 2,6116/2,6125, val SFT 1,9040 vs 1,9046/1,9035,
+set kontrol t4 1,9415 vs 1,9400/1,9429; semua selisih jauh di bawah batas ±0,010 yang dipra-registrasi)), sehingga **paket 3 menjadi produksi sejak 26 Des**. Sisa terbesar: matmul ~75% waktu (matmul besar sudah 5,5 dari 6,4 TFLOPS cuBLAS), sehingga
 percepatan besar berikutnya praktis hanya lewat tensor core, yang mengubah numerik dan butuh run validasi tersendiri.
 Pengukuran sesudahnya: TF32 hampir tak membantu di bentuk matriks ini (1,0–1,3×). BF16 memangkas langkah 24 → 18 ms (−26%,
 prototipe kernel sudah benar), tapi galat gradiennya 4–9% per langkah (FP32: ~0,0001%), jadi baru boleh dipakai sesudah run
@@ -154,9 +155,10 @@ hasil bisa dilacak ke kode persisnya.
 Versi Linux juga membangun alat CPU untuk pipa uji (`buat_sft`, `generate_konteks`, `generate_ringan`). Nama keluaran
 tetap `*.exe` di kedua sistem supaya skrip Python tidak perlu diubah.
 
-Build produksi memakai paket optimasi 2 (`PRESISI=p2`, bawaan; cap versi berakhiran `-p2`): sakelar paket 1
-`-DGK_MM_F32 -DGK_KEPALA_F32 -DGK_SIMPAN_F32 -DGK_MM_V2` ditambah delapan sakelar paket 2 yang tidak mengubah numerik (termasuk `-DGK_PARSIAL_F32`). Paket 1
-masih bisa dibangun dengan `PRESISI=p1`, dan cap versinya berakhiran `-p1`. Engine sebelumnya masih bisa dibangun dengan `PRESISI=f32` atau
+Build produksi memakai paket optimasi 3 (`PRESISI=p3`, bawaan sejak 26 Des; cap versi berakhiran `-p3`): sakelar paket 1
+`-DGK_MM_F32 -DGK_KEPALA_F32 -DGK_SIMPAN_F32 -DGK_MM_V2`, delapan sakelar paket 2 yang tidak mengubah numerik (termasuk `-DGK_PARSIAL_F32`),
+ditambah `-DGK_LN_F32` (statistik LayerNorm float, lolos run validasi penuh). Paket 2 masih bisa dibangun dengan `PRESISI=p2` dan paket 1
+dengan `PRESISI=p1`; cap versinya berakhiran `-p2` atau `-p1`. Engine sebelumnya masih bisa dibangun dengan `PRESISI=f32` atau
 `PRESISI=df64 bash build_gpu.sh`. Model terkuantisasi ditulis dengan `python kuantisasi_simpan.py tulis <ckpt> <keluar.alq>
 i8sc|campuran` dan dijalankan di CPU dengan bobot tetap terkuantisasi lewat `generate_ringan.exe <prompt> <token> <berkas.alq>
 <vocab> <suhu> <top_p> <seed> q`. `generate_konteks` dibangun dari sumber yang sama (`generate_ringan.cpp` + argumen ke-9
