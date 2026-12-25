@@ -20,10 +20,21 @@ int main(int argc, char** argv) {
     const int N = argc >= 5 ? std::stoi(argv[4]) : 200, B = argc >= 6 ? std::stoi(argv[5]) : 16;
     const int H = argc >= 7 ? std::stoi(argv[6]) : 4, T = 64, V = 8000;
     std::mt19937 rng(1337);
+    // Rincian VRAM (25 Des 2026): cudaMemGetInfo per tahap. "terpakai" = total - bebas (termasuk konteks CUDA & proses lain).
+    auto vram = [](const char* tahap) {
+        static double awal = -1; size_t bebas, total; cudaFree(0); cudaMemGetInfo(&bebas, &total);
+        const double pakai = (total - bebas) / 1048576.0;
+        if (awal < 0) awal = pakai;
+        std::cout << "  vram " << std::left << std::setw(26) << tahap << std::right << std::fixed << std::setprecision(1)
+                  << pakai << " MiB terpakai (+" << pakai - awal << " sejak konteks)\n";
+    };
+    vram("konteks CUDA");
     ModelConfig cfg{V, L, D, H, F, T};
     ModelTransformer cpu = buat_model(cfg, rng);
     GpuModel m = buat_gpu_model(cfg, B);
+    vram("model (emb, kepala, buffer)");
     for (int l = 0; l < L; ++l) m.blocks.push_back(buat_gpu_block(D, H, F, T, B));
+    vram("+ blok");
     gpu_upload_model_from_cpu(m, cpu);
 
     std::vector<int> in(B * T), tg(B * T);
@@ -57,6 +68,15 @@ int main(int argc, char** argv) {
 #endif
     for (int i = 0; i < 20; ++i) langkah(nullptr);   // pemanasan
     cudaDeviceSynchronize();
+    vram("sesudah pemanasan");
+    // Biaya CPU meluncurkan satu langkah (25 Des 2026): GPU dikosongkan dulu, lalu ukur waktu host sampai semua kernel
+    // satu langkah ter-antre. Jauh di bawah waktu langkah -> peluncuran tak menghambat (CUDA Graphs tak banyak menolong).
+    double antre = 0;
+    for (int i = 0; i < 50; ++i) {
+        cudaDeviceSynchronize(); auto h0 = Jam::now(); langkah(nullptr); antre += ms(h0, Jam::now());
+    }
+    cudaDeviceSynchronize();
+    antre /= 50;
     auto s0 = Jam::now();
     for (int i = 0; i < N; ++i) langkah(nullptr);
     cudaDeviceSynchronize();
@@ -68,6 +88,7 @@ int main(int argc, char** argv) {
               << "bentuk d" << D << " ff" << F << " L" << L << " batch " << B << " | " << N << " langkah\n"
               << "  alur      : " << alur << " ms/langkah = " << (B * 1000.0 / alur) << " chunk/dtk\n"
               << "  rinci     : forward " << w[0] / N << " | backward " << w[1] / N << " | skala+clip " << w[2] / N
-              << " | adam " << w[3] / N << " ms  (jumlah " << tot / N << ")\n";
+              << " | adam " << w[3] / N << " ms  (jumlah " << tot / N << ")\n"
+              << "  antre CPU : " << antre << " ms/langkah (waktu host meluncurkan satu langkah)\n";
     return 0;
 }

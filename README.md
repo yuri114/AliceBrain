@@ -59,6 +59,16 @@ Ukuran model (semua 4 head, d_ff = 4 × d_model, vocab 8.000):
 - **Paket optimasi 1 jadi produksi (24 Des 2026):** kernel matmul baru, Adam satu kernel, sinkronisasi CPU–GPU
   dikurangi, dan penyimpanan float. Langkah training 1,51× lebih cepat lagi, VRAM training −29% (1.026 → 734 MiB),
   memori training 32 → 16 byte per parameter. Lolos validasi run penuh terhadap engine df64 dan FP32 (semua dalam ±0,010).
+- **Paket optimasi 2 jadi produksi (25 Des 2026):** tujuh perubahan engine yang tidak mengubah satu bit pun hasil
+  hitungan (diuji tensor per tensor): LayerNorm dan atensi terlebur, matmul memuat data 4 sekaligus, dX dan dW dihitung
+  bersamaan, serta buffer FFN, logit, dan alokasi VRAM dipakai ulang. Langkah training **34,5 → 24,4 ms (−29%)**, VRAM
+  training **624 → 440 MiB (−29%)**.
+- **Model jadi bisa disimpan 8-bit (25 Des 2026):** juara 72 MB → **9 MB (INT8, tanpa kerugian)** atau **5,8 MB** (campuran
+  8/4-bit, loss +0,005, masih perlu uji bicara). Semua program membaca berkas ini langsung. Inferensi CPU kini bisa
+  **memegang bobot 8/4-bit di memori** (`generate_ringan` mode `q`): RAM proses 41 MB (f32) → **17–22 MB**, teks identik
+  bit dengan model yang didekuantisasi penuh.
+- **Inferensi CPU 3,5× lebih cepat (25 Des 2026):** perkalian matriks berblok menggantikan perkalian per posisi saat jendela
+  konteks bergeser; 400 token 14,8 → 4,3 detik, teks identik bit dengan versi lama (48/48 kasus).
 - **Berikutnya:** [peta jalan optimasi](#peta-jalan-optimasi) di skala 9 juta parameter. Model baru diperbesar
   (L4 d520, 17,2 juta parameter) sesudah optimasi ini tuntas.
 - **Batas yang diketahui:** pemilih dalam kolam mentok di AUC ~0,6. Hambatan utamanya ada pada
@@ -76,7 +86,7 @@ state optimizer masih double. Checkpoint 72 MB.
 |---|---|---|
 | 1 | ~~Validasi engine FP32~~ **selesai, setara** | engine cepat jadi produksi |
 | 2 | ~~Kernel matmul baru, kepala keluaran membaca float, Adam satu kernel, sinkronisasi CPU–GPU dikurangi, bobot induk dan state optimizer float, aliran residual float~~ **selesai, setara** | ~1,5–2× lebih cepat; memori training 32 → 16–20 byte per parameter |
-| 3 | Kuantisasi per matriks berdasarkan sensitivitas; embedding token sering presisi tinggi, token langka 4-bit (tanpa training) | checkpoint 72 MB → ~5–9 MB |
+| 3 | Kuantisasi per matriks berdasarkan sensitivitas; embedding token sering presisi tinggi, token langka 4-bit (tanpa training) | **selesai di CPU:** berkas 72 MB → 9 MB (INT8, tanpa kerugian) atau 5,8 MB (campuran, loss +0,005); inferensi CPU memegang bobot 8/4-bit di memori (RAM 41 → 17–22 MB, identik bit); versi GPU belum |
 | 4 | Tensor core TF32, presisi dipilih per bagian (run tersendiri) | matmul ~1,5–2× lagi |
 | 5 | Batch lebih besar (run tersendiri + uji bicara) | langkah lebih sedikit |
 | 6 | Nanti, saat model besar: BF16, Adam 8-bit, gradient checkpointing | memori 2–4× lagi |
@@ -94,7 +104,26 @@ langsung di Adam, loss dan norma gradien ditampung di GPU dan dibaca sekali per 
 ukuran berada dalam ±0,010 dari engine df64 maupun FP32: val pretraining 2,9231 / 2,8122 / 2,6833 / 2,6125, val SFT 1,9035,
 set kontrol 1,9429 (df64 1,9400, FP32 1,9425). Di run sungguhan satu epoch pretraining kini sekitar 3.800–4.000 detik
 (sebelumnya sekitar 6.000), SFT 3,2 jam. Total sejak awal optimasi: sekitar 3× lebih cepat dan memori training
-32 → 16 byte per parameter. Berikutnya langkah 3 (kuantisasi untuk inferensi), sudah dipra-registrasi.
+32 → 16 byte per parameter.
+
+Studi langkah 3 (25 Des 2026, tanpa training, kuantisasi disimulasikan lalu diskor di set kontrol): model juara bisa disimpan
+**INT8 di 1 byte per parameter (9 MB) tanpa kerugian** (loss −0,0003), atau **campuran 8/4-bit di 0,65 byte per parameter
+(5,8 MB) dengan loss +0,005**, 12× lebih kecil dari 72 MB. 4-bit seragam gagal (+0,048). Yang paling sensitif adalah embedding
+posisi dan token yang sering muncul (1.575 token menutup 95% kemunculan), jadi keduanya tetap 8-bit, sedangkan token langka dan
+sebagian besar matriks blok tahan 4-bit. Format campuran masih perlu uji bicara sebelum dipakai. Inferensi CPU yang memegang
+bobot 8/4-bit di memori sudah ada (`generate_ringan` mode `q`): bobot 9,1 MB (INT8) atau 6,4 MB (campuran), RAM proses
+22 / 17 MB, dan teksnya identik bit dengan model yang didekuantisasi penuh.
+
+Paket 2 (25 Des 2026) memangkas lagi waktu dan memori tanpa mengubah numerik: hasilnya identik bit dengan paket 1 (272 dari
+320 tensor gradien identik, sama persis dengan dua run paket 1 yang dibandingkan satu sama lain; sisanya memakai penjumlahan atomik
+sejak dulu). Uji pendek dengan program sungguhan memberi angka loss, skor, dan akurasi DPO yang sama. **Langkah training 34,5 →
+24,4 ms dan VRAM 624 → 440 MiB.** Calon tambahan yang juga identik bit (menunggu keputusan produksi): parsial split-K disimpan float
+(`-DGK_PARSIAL_F32`), −1,1 ms dan −26 MiB lagi. Paket 3 (ditambah LayerNorm float, mengubah numerik, ~21,8 ms per langkah) sudah
+dipra-registrasi dan menunggu run validasi penuh. Sisa terbesar: matmul ~75% waktu (matmul besar sudah 5,5 dari 6,4 TFLOPS cuBLAS), sehingga
+percepatan besar berikutnya praktis hanya lewat tensor core, yang mengubah numerik dan butuh run validasi tersendiri.
+Pengukuran sesudahnya: TF32 hampir tak membantu di bentuk matriks ini (1,0–1,3×). BF16 memangkas langkah 24 → 18 ms (−26%,
+prototipe kernel sudah benar), tapi galat gradiennya 4–9% per langkah (FP32: ~0,0001%), jadi baru boleh dipakai sesudah run
+validasi penuh. Batch lebih besar hanya menambah 8–12% throughput karena GPU sudah jenuh di batch 16.
 
 Catatan: menurunkan presisi pernah kalah di model 1,1 juta parameter (Agustus 2026). Validasi sekarang di 9 juta
 parameter sejauh ini setara, tapi langkah yang menyentuh bobot induk dan embedding tetap diawasi paling ketat.
@@ -125,9 +154,13 @@ hasil bisa dilacak ke kode persisnya.
 Versi Linux juga membangun alat CPU untuk pipa uji (`buat_sft`, `generate_konteks`, `generate_ringan`). Nama keluaran
 tetap `*.exe` di kedua sistem supaya skrip Python tidak perlu diubah.
 
-Build produksi memakai sakelar `-DGK_MM_F32 -DGK_KEPALA_F32 -DGK_SIMPAN_F32 -DGK_MM_V2` (paket optimasi 1, sekitar 3× lebih
-cepat dari df64), dan cap versinya berakhiran `-p1`. Engine sebelumnya masih bisa dibangun dengan `PRESISI=f32` atau
-`PRESISI=df64 bash build_gpu.sh`.
+Build produksi memakai paket optimasi 2 (`PRESISI=p2`, bawaan; cap versi berakhiran `-p2`): sakelar paket 1
+`-DGK_MM_F32 -DGK_KEPALA_F32 -DGK_SIMPAN_F32 -DGK_MM_V2` ditambah tujuh sakelar paket 2 yang tidak mengubah numerik. Paket 1
+masih bisa dibangun dengan `PRESISI=p1`, dan cap versinya berakhiran `-p1`. Engine sebelumnya masih bisa dibangun dengan `PRESISI=f32` atau
+`PRESISI=df64 bash build_gpu.sh`. Model terkuantisasi ditulis dengan `python kuantisasi_simpan.py tulis <ckpt> <keluar.alq>
+i8sc|campuran` dan dijalankan di CPU dengan bobot tetap terkuantisasi lewat `generate_ringan.exe <prompt> <token> <berkas.alq>
+<vocab> <suhu> <top_p> <seed> q`. `generate_konteks` dibangun dari sumber yang sama (`generate_ringan.cpp` + argumen ke-9
+`[konteks]`), jadi mode `q` juga tersedia di sana.
 
 Resep run ada di `jalankan_*.sh` (Linux) dan `jalankan_*.ps1` (Windows). Uji kesetaraan antar-sistem ada di `build_uji/`,
 dan langkah pindah ke Linux di `MIGRASI_LINUX.md`. Data dan checkpoint tidak disertakan di repo ini.

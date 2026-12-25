@@ -13,6 +13,10 @@
 #include <iostream>
 #include <filesystem>
 #include <algorithm>
+#include <cstring>
+#include <cstdint>
+#include <cmath>
+#include <iterator>
 
 // CATATAN: dulu di sini ada opsi `-DALICEBRAIN_GPU` yang mengalihkan matmul
 // W_out ke shim CUDA lama (engine_gpu/matmul_gpu_wout.hpp). Sudah DIHAPUS --
@@ -193,9 +197,93 @@ inline bool pasang_bobot(ModelTransformer& m, const std::vector<double>& w) {
     return true;
 }
 
+// ============================================================================
+// Q2 (25 Des 2026): checkpoint TERKUANTISASI "ALQUANT1" (ditulis kuantisasi_simpan.py). Didekuantisasi ke double saat muat
+// dgn rumus & urutan operasi SAMA dgn kuantisasi_simulasi.py -> nilai identik bit dgn model simulasi Q1 (yang angka set
+// kontrolnya sudah diukur). Format: lihat docstring kuantisasi_simpan.py.
+inline double alq_f16(uint16_t h) {             // IEEE half -> double, eksak
+    const int e = (h >> 10) & 31, mnt = h & 1023;
+    const double tanda = (h & 0x8000) ? -1.0 : 1.0;
+    if (e == 0) return tanda * std::ldexp(static_cast<double>(mnt), -24);
+    if (e == 31) return mnt ? std::nan("") : tanda * INFINITY;
+    return tanda * std::ldexp(static_cast<double>(mnt | 1024), e - 25);
+}
+struct AlqBaca {
+    const std::vector<unsigned char>& b; size_t i = 0; bool ok = true;
+    template <typename T> T ambil() { T v{}; if (i + sizeof(T) > b.size()) { ok = false; return v; }
+                                      std::memcpy(&v, b.data() + i, sizeof(T)); i += sizeof(T); return v; }
+};
+// Satu sub-tensor kode 1/2; tulis(baris_keluaran, kolom_masukan, nilai) menaruh nilai di tensor tujuan.
+template <typename F>
+inline bool alq_sub(AlqBaca& r, F tulis) {
+    const int kode = r.ambil<uint8_t>(), k = r.ambil<uint8_t>(); r.ambil<uint8_t>();   // sumbu: ditangani pemanggil
+    const uint32_t g0 = r.ambil<uint32_t>(), n_out = r.ambil<uint32_t>(), n_in = r.ambil<uint32_t>();
+    if (!r.ok || (kode != 1 && kode != 2) || k < 1 || k > 8) return false;
+    const uint32_t g = g0 ? g0 : n_in, ng = (n_in + g - 1) / g;
+    std::vector<double> s((size_t)n_out * ng), lo;
+    for (auto& v : s) v = alq_f16(r.ambil<uint16_t>());
+    if (kode == 2) { lo.resize(s.size()); for (auto& v : lo) v = alq_f16(r.ambil<uint16_t>()); }
+    const size_t n = (size_t)n_out * n_in, nb = (n * k + 7) / 8;
+    if (!r.ok || r.i + nb > r.b.size()) return false;
+    const unsigned char* bit = r.b.data() + r.i; r.i += nb;
+    const long long qm = (1LL << (k - 1)) - 1;
+    for (size_t e = 0; e < n; ++e) {
+        long long q = 0;
+        for (int t = 0; t < k; ++t) { const size_t p = e * k + t; q |= (long long)((bit[p >> 3] >> (p & 7)) & 1) << t; }
+        const uint32_t o = (uint32_t)(e / n_in), c = (uint32_t)(e % n_in), kel = c / g;
+        const double sk = s[(size_t)o * ng + kel];
+        tulis(o, c, kode == 1 ? static_cast<double>(q - qm) * sk : lo[(size_t)o * ng + kel] + static_cast<double>(q) * sk);
+    }
+    return true;
+}
+inline bool muat_model_alq(const std::string& path, ModelConfig& cfg, ModelTransformer& m, std::mt19937& rng) {
+    std::ifstream f(path, std::ios::binary);
+    std::vector<unsigned char> b((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    AlqBaca r{b}; r.i = 8;
+    cfg = r.ambil<ModelConfig>();
+    if (!r.ok) return false;
+    m = buat_model(cfg, rng);
+    for (auto& p : daftar_parameter(m)) {
+        const int R = p->rows, C = p->cols;
+        auto& w = p->nilai;
+        const int kode = r.b.size() > r.i ? r.b[r.i] : -1;
+        if (kode == 0) {
+            r.i += 1;
+            for (auto& v : w) v = alq_f16(r.ambil<uint16_t>());
+        } else if (kode == 1 || kode == 2) {
+            const int sumbu = r.b[r.i + 2];   // 0: W (masuk x keluar) disimpan transpos; 1: baris = kanal
+            if (!alq_sub(r, [&](uint32_t o, uint32_t c, double v) {
+                    if (sumbu == 0) w[(size_t)c * C + o] = v; else w[(size_t)o * C + c] = v; })) return false;
+        } else if (kode == 3) {           // emb pecah per frekuensi: bitmap baris atas, lalu sub atas & sub sisa (sumbu 1)
+            r.i += 1;
+            const uint32_t n = r.ambil<uint32_t>();
+            if (!r.ok || (int)n != R || r.i + (n + 7) / 8 > r.b.size()) return false;
+            std::vector<int> atas, sisa;
+            for (uint32_t i = 0; i < n; ++i) ((r.b[r.i + (i >> 3)] >> (i & 7)) & 1 ? atas : sisa).push_back((int)i);
+            r.i += (n + 7) / 8;
+            for (auto* daftar : {&atas, &sisa})
+                if (!alq_sub(r, [&](uint32_t o, uint32_t c, double v) { w[(size_t)(*daftar)[o] * C + c] = v; })) return false;
+        } else {
+            std::cerr << "ALQ " << path << ": kode tensor tak dikenal " << kode << "\n"; return false;
+        }
+        if (!r.ok) break;
+    }
+    if (!r.ok || r.i != b.size()) {
+        std::cerr << "ALQ " << path << ": berkas rusak/terpotong (posisi " << r.i << " dari " << b.size() << ")\n";
+        return false;
+    }
+    return true;
+}
+
 inline bool muat_model(const std::string& path, ModelConfig& cfg, ModelTransformer& m, std::mt19937& rng) {
     std::ifstream f(path, std::ios::binary);
     if (!f) return false;
+    {   // Q2: berkas terkuantisasi dikenali dari magic-nya
+        char magic[8] = {};
+        f.read(magic, 8);
+        if (f.gcount() == 8 && std::memcmp(magic, "ALQUANT1", 8) == 0) return muat_model_alq(path, cfg, m, rng);
+        f.clear(); f.seekg(0, std::ios::beg);
+    }
     f.read(reinterpret_cast<char*>(&cfg), sizeof(cfg));
     m = buat_model(cfg, rng);  // alokasi ukuran benar, isinya nanti ditimpa muat_tensor
 

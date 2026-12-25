@@ -15,10 +15,12 @@
 // dihitung ulang penuh -- sama seperti generate.exe. Mode `f32` (bawaan) hanya membulatkan BOBOT ke float.
 //
 // Pakai (argumen 1-7 SAMA dengan generate.exe):
-//   generate_ringan [prompt] [token] [ckpt] [vocab] [suhu] [top_p] [seed] [f32|f64]
+//   generate_ringan [prompt] [token] [ckpt] [vocab] [suhu] [top_p] [seed] [f32|f64|q]
+//   q (25 Des 2026): hanya berkas ALQUANT1; bobot tetap 8/4-bit di memori, teks IDENTIK dgn f64 pada berkas yang sama.
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <fstream>
 #include <iostream>
@@ -26,21 +28,41 @@
 #include <string>
 #include <vector>
 
-#include "engine/model.hpp"   // hanya untuk ModelConfig (tata letak kepala berkas checkpoint)
+#include "engine/model.hpp"   // ModelConfig + muat_model_alq (berkas terkuantisasi Q2)
+#include "engine/kuant_inferensi.hpp"   // mode q: bobot 8/4-bit tetap terkuantisasi di memori
 #include "tokenizer/bpe.hpp"
+
+// Mode q (25 Des 2026): matriks = QMat (kode 8/4-bit + skala, engine/kuant_inferensi.hpp), vektor = float (nilai f16 eksak).
+struct Q8 {};
+template <class W> struct Simpan { using Mat = std::vector<W>; using Vek = std::vector<W>; };
+template <> struct Simpan<Q8> { using Mat = QMat; using Vek = std::vector<float>; };
 
 template <class W>
 struct Blok {
-    std::vector<W> W_o, ln1_g, ln1_b, ln2_g, ln2_b, W_ff1, b_ff1, W_ff2, b_ff2;
-    std::vector<std::vector<W>> W_q, W_k, W_v;  // per head, [d_model x d_head]
+    using Mat = typename Simpan<W>::Mat; using Vek = typename Simpan<W>::Vek;
+    Mat W_o, W_ff1, W_ff2;
+    Vek ln1_g, ln1_b, ln2_g, ln2_b, b_ff1, b_ff2;
+    std::vector<Mat> W_q, W_k, W_v;  // per head, [d_model x d_head]
 };
 
 template <class W>
 struct Model {
     ModelConfig cfg{};
-    std::vector<W> emb, pos, lnf_g, lnf_b, b_out;
+    typename Simpan<W>::Mat emb, pos;
+    typename Simpan<W>::Vek lnf_g, lnf_b, b_out;
     std::vector<Blok<W>> blok;
 };
+
+// Akses seragam utk kedua jenis simpanan. Urutan operasi & nilai sama: QMat menghitung nilai double yang identik dgn
+// bobot yang didekuantisasi penuh.
+template <class W> static inline double el(const std::vector<W>& m, int r, int c, int D) { return static_cast<double>(m[(size_t)r * D + c]); }
+static inline double el(const QMat& m, int r, int c, int) { return m.nilai(r, c); }
+template <class W> static inline double baris_titik(const std::vector<W>& m, int r, const double* x, int D) {
+    double s = 0.0; const W* e = &m[(size_t)r * D];
+    for (int p = 0; p < D; ++p) s += x[p] * static_cast<double>(e[p]);
+    return s;
+}
+static inline double baris_titik(const QMat& m, int r, const double* x, int) { return m.titik(r, x); }
 
 // Baca n double dari berkas berurutan (urutan daftar_parameter), simpan sebagai W. Dibaca per potongan supaya
 // tidak ada salinan double seukuran model.
@@ -59,10 +81,46 @@ static bool baca(std::ifstream& f, std::vector<W>& out, size_t n) {
     return true;
 }
 
+// Q2 (25 Des 2026): urutan tensor (= daftar_parameter) dipisah dari sumbernya: berkas double biasa ATAU berkas
+// terkuantisasi ALQUANT1 yang didekuantisasi engine/model.hpp (muat_model_alq).
+template <class W, class Ambil>
+static bool susun(Model<W>& m, Ambil ambil) {
+    const ModelConfig& c = m.cfg;
+    const size_t V = c.vocab_size, D = c.d_model, L = c.seq_len, F = c.d_ff, H = c.n_head, DH = D / H;
+    bool ok = ambil(m.emb, V * D) && ambil(m.pos, L * D) && ambil(m.lnf_g, D) && ambil(m.lnf_b, D) &&
+              ambil(m.b_out, V);
+    m.blok.resize(c.n_layer);
+    for (auto& b : m.blok) {
+        ok = ok && ambil(b.W_o, D * D) && ambil(b.ln1_g, D) && ambil(b.ln1_b, D) && ambil(b.ln2_g, D) &&
+             ambil(b.ln2_b, D) && ambil(b.W_ff1, D * F) && ambil(b.b_ff1, F) && ambil(b.W_ff2, F * D) &&
+             ambil(b.b_ff2, D);
+        b.W_q.resize(H); b.W_k.resize(H); b.W_v.resize(H);
+        for (auto& w : b.W_q) ok = ok && ambil(w, D * DH);
+        for (auto& w : b.W_k) ok = ok && ambil(w, D * DH);
+        for (auto& w : b.W_v) ok = ok && ambil(w, D * DH);
+    }
+    return ok;
+}
+
 template <class W>
 static bool muat(const std::string& path, Model<W>& m) {
     std::ifstream f(path, std::ios::binary);
     if (!f) return false;
+    {
+        char magic[8] = {};
+        f.read(magic, 8);
+        if (f.gcount() == 8 && std::memcmp(magic, "ALQUANT1", 8) == 0) {
+            ModelTransformer mt; std::mt19937 rng0(0);
+            if (!muat_model_alq(path, m.cfg, mt, rng0)) return false;
+            const std::vector<double> w = ambil_bobot(mt);
+            size_t i = 0;
+            auto ambil = [&](std::vector<W>& out, size_t n) {
+                if (i + n > w.size()) return false;
+                out.resize(n); for (size_t j = 0; j < n; ++j) out[j] = static_cast<W>(w[i + j]); i += n; return true; };
+            return susun(m, ambil) && i == w.size();
+        }
+        f.clear(); f.seekg(0, std::ios::beg);
+    }
     f.read(reinterpret_cast<char*>(&m.cfg), sizeof(m.cfg));
     const ModelConfig& c = m.cfg;
     const size_t V = c.vocab_size, D = c.d_model, L = c.seq_len, F = c.d_ff, H = c.n_head, DH = D / H;
@@ -77,30 +135,102 @@ static bool muat(const std::string& path, Model<W>& m) {
         return false;
     }
     f.seekg(sizeof(ModelConfig), std::ios::beg);
-    bool ok = baca(f, m.emb, V * D) && baca(f, m.pos, L * D) && baca(f, m.lnf_g, D) && baca(f, m.lnf_b, D) &&
-              baca(f, m.b_out, V);
-    m.blok.resize(c.n_layer);
+    return susun(m, [&](std::vector<W>& out, size_t n) { return baca(f, out, n); });
+}
+
+// Mode q: berkas ALQUANT1 dibaca TANPA dekuantisasi; urutan tensor = daftar_parameter.
+static bool muat(const std::string& path, Model<Q8>& m) {
+    std::vector<QTensor> t;
+    if (!muat_alq_kuant(path, m.cfg, t)) { std::cerr << "mode q butuh berkas ALQUANT1 (kuantisasi_simpan.py)\n"; return false; }
+    const int H = m.cfg.n_head; size_t i = 0;
+    auto mat = [&](QMat& x) { if (i >= t.size() || !t[i].matriks) return false; x = std::move(t[i++].mat); return true; };
+    auto vek = [&](std::vector<float>& x) { if (i >= t.size() || t[i].matriks) return false; x = std::move(t[i++].vek); return true; };
+    bool ok = mat(m.emb) && mat(m.pos) && vek(m.lnf_g) && vek(m.lnf_b) && vek(m.b_out);
+    m.blok.resize(m.cfg.n_layer);
     for (auto& b : m.blok) {
-        ok = ok && baca(f, b.W_o, D * D) && baca(f, b.ln1_g, D) && baca(f, b.ln1_b, D) && baca(f, b.ln2_g, D) &&
-             baca(f, b.ln2_b, D) && baca(f, b.W_ff1, D * F) && baca(f, b.b_ff1, F) && baca(f, b.W_ff2, F * D) &&
-             baca(f, b.b_ff2, D);
+        ok = ok && mat(b.W_o) && vek(b.ln1_g) && vek(b.ln1_b) && vek(b.ln2_g) && vek(b.ln2_b) && mat(b.W_ff1) && vek(b.b_ff1)
+                && mat(b.W_ff2) && vek(b.b_ff2);
         b.W_q.resize(H); b.W_k.resize(H); b.W_v.resize(H);
-        for (auto& w : b.W_q) ok = ok && baca(f, w, D * DH);
-        for (auto& w : b.W_k) ok = ok && baca(f, w, D * DH);
-        for (auto& w : b.W_v) ok = ok && baca(f, w, D * DH);
+        for (auto& w : b.W_q) ok = ok && mat(w);
+        for (auto& w : b.W_k) ok = ok && mat(w);
+        for (auto& w : b.W_v) ok = ok && mat(w);
     }
-    return ok;
+    if (ok && i == t.size()) {
+        size_t by = m.emb.byte() + m.pos.byte() + 4 * (m.lnf_g.size() + m.lnf_b.size() + m.b_out.size());
+        for (auto& b : m.blok) {
+            by += b.W_o.byte() + b.W_ff1.byte() + b.W_ff2.byte();
+            for (auto* v : {&b.ln1_g, &b.ln1_b, &b.ln2_g, &b.ln2_b, &b.b_ff1, &b.b_ff2}) by += 4 * v->size();
+            for (auto* g : {&b.W_q, &b.W_k, &b.W_v}) for (auto& w : *g) by += w.byte();
+        }
+        std::cerr << "mode q: bobot di memori " << by << " byte\n";
+    }
+    return ok && i == t.size();
 }
 
 // x[1 x k] * w[k x n] -> out[n]; urutan p naik, sama dengan matmul() tensor.hpp.
+static void kali_vm(const double* x, const QMat& w, double* out, int k, int n) {
+    (void)k;
+    #pragma omp parallel for if(1LL * k * n >= 200000)
+    for (int j = 0; j < n; ++j) out[j] = w.titik(j, x);   // kanal j = kolom keluaran, c naik = p naik
+}
 template <class W>
-static void kali_vm(const double* x, const W* w, double* out, int k, int n) {
+static void kali_vm(const double* x, const std::vector<W>& wv, double* out, int k, int n) {
+    const W* w = wv.data();
     // Tiap out[j] dihitung satu thread dengan urutan p naik -> hasil identik berapa pun jumlah thread.
     #pragma omp parallel for if(1LL * k * n >= 200000)
     for (int j = 0; j < n; ++j) {
         double s = 0.0;
         for (int p = 0; p < k; ++p) s += x[p] * static_cast<double>(w[static_cast<size_t>(p) * n + j]);
         out[j] = s;
+    }
+}
+
+// ---- Perkalian matriks berblok untuk penuh() (25 Des 2026) ----
+// Dulu penuh() memanggil kali_vm per posisi: bobot dibaca (dan di mode q didekode) ulang T kali per token. Kini
+// KB kolom bobot disalin/didekode SEKALI ke buf[p][jj] (double), lalu dipakai untuk semua T baris. Tiap OUT[t][j]
+// tetap SATU akumulator mulai 0,0 yang menjumlah x[p]*w[p][j] dengan p naik = persis kali_vm -> identik bit
+// (vektorisasi hanya MELINTASI kolom, tidak pernah mengubah urutan jumlah satu kolom).
+constexpr int KB = 4;   // sapuan 25 Des (300 token, 20 thread): KB 2 = 4,2 s, 4 = 3,1 s, 8 = 5,5 s, 16 = 7,0 s; pecah baris tak menolong
+template <class W>
+static inline void isi_blok(const std::vector<W>& w, int k, int n, int j0, int nj, double* buf) {
+    for (int p = 0; p < k; ++p)
+        for (int jj = 0; jj < KB; ++jj)
+            buf[(size_t)p * KB + jj] = jj < nj ? static_cast<double>(w[(size_t)p * n + j0 + jj]) : 0.0;
+}
+static inline void isi_blok(const QMat& w, int k, int, int j0, int nj, double* buf) {
+    for (int jj = 0; jj < KB; ++jj) {
+        if (jj < nj) w.isi_kanal(j0 + jj, buf + jj, KB);
+        else for (int p = 0; p < k; ++p) buf[(size_t)p * KB + jj] = 0.0;
+    }
+}
+template <class Mat>
+struct TugasMM { const double* X; const Mat* w; double* OUT; int k, n; };
+// Semua tugas (beberapa matriks sekaligus, mis. K & V 4 head) dibagi per blok kolom ke thread.
+template <class Mat>
+static void kali_mm(const std::vector<TugasMM<Mat>>& tg, int T) {
+    std::vector<std::pair<int, int>> blok;   // (tugas, j0)
+    for (int i = 0; i < (int)tg.size(); ++i)
+        for (int j0 = 0; j0 < tg[i].n; j0 += KB) blok.push_back({i, j0});
+    #pragma omp parallel
+    {
+        std::vector<double> buf;
+        #pragma omp for schedule(dynamic, 4)
+        for (int b = 0; b < (int)blok.size(); ++b) {
+            const TugasMM<Mat>& u = tg[blok[b].first];
+            const int j0 = blok[b].second, nj = std::min(KB, u.n - j0), k = u.k;
+            buf.resize((size_t)k * KB);
+            isi_blok(*u.w, k, u.n, j0, nj, buf.data());
+            for (int t = 0; t < T; ++t) {
+                const double* x = u.X + (size_t)t * k;
+                double s[KB] = {};
+                for (int p = 0; p < k; ++p) {
+                    const double xp = x[p]; const double* bp = &buf[(size_t)p * KB];
+                    for (int jj = 0; jj < KB; ++jj) s[jj] += xp * bp[jj];
+                }
+                double* o = u.OUT + (size_t)t * u.n + j0;
+                for (int jj = 0; jj < nj; ++jj) o[jj] = s[jj];
+            }
+        }
     }
 }
 
@@ -138,16 +268,16 @@ struct Mesin {
         const int t = n_cache;
         std::vector<double> x(D), xn(D), q(DH), kk(DH), vv(DH), gab(D), ao(D), x2(D), x2n(D), hid(F), ff(D);
         for (int j = 0; j < D; ++j)
-            x[j] = static_cast<double>(m.emb[static_cast<size_t>(tok) * D + j]) + static_cast<double>(m.pos[static_cast<size_t>(t) * D + j]);
+            x[j] = el(m.emb, tok, j, D) + el(m.pos, t, j, D);
         const double skala = 1.0 / std::sqrt(static_cast<double>(DH));
         std::vector<double> skor(t + 1);
         for (size_t l = 0; l < m.blok.size(); ++l) {
             const Blok<W>& b = m.blok[l];
             layer_norm(x.data(), b.ln1_g.data(), b.ln1_b.data(), xn.data(), D);
             for (int h = 0; h < H; ++h) {
-                kali_vm(xn.data(), b.W_q[h].data(), q.data(), D, DH);
-                kali_vm(xn.data(), b.W_k[h].data(), &K[l][h][static_cast<size_t>(t) * DH], D, DH);
-                kali_vm(xn.data(), b.W_v[h].data(), &Vc[l][h][static_cast<size_t>(t) * DH], D, DH);
+                kali_vm(xn.data(), b.W_q[h], q.data(), D, DH);
+                kali_vm(xn.data(), b.W_k[h], &K[l][h][static_cast<size_t>(t) * DH], D, DH);
+                kali_vm(xn.data(), b.W_v[h], &Vc[l][h][static_cast<size_t>(t) * DH], D, DH);
                 // skor = (Q K^T) * skala  (+ mask 0 untuk j <= t; j > t menyumbang exp(..)=0 eksak di tensor.hpp)
                 double maxv = 0.0;
                 for (int j = 0; j <= t; ++j) {
@@ -166,12 +296,12 @@ struct Mesin {
                     gab[h * DH + d] = s;
                 }
             }
-            kali_vm(gab.data(), b.W_o.data(), ao.data(), D, D);
+            kali_vm(gab.data(), b.W_o, ao.data(), D, D);
             for (int j = 0; j < D; ++j) x2[j] = x[j] + ao[j];
             layer_norm(x2.data(), b.ln2_g.data(), b.ln2_b.data(), x2n.data(), D);
-            kali_vm(x2n.data(), b.W_ff1.data(), hid.data(), D, F);
+            kali_vm(x2n.data(), b.W_ff1, hid.data(), D, F);
             for (int j = 0; j < F; ++j) { double v = hid[j] + static_cast<double>(b.b_ff1[j]); hid[j] = v > 0.0 ? v : 0.0; }
-            kali_vm(hid.data(), b.W_ff2.data(), ff.data(), F, D);
+            kali_vm(hid.data(), b.W_ff2, ff.data(), F, D);
             for (int j = 0; j < D; ++j) x[j] = x2[j] + (ff[j] + static_cast<double>(b.b_ff2[j]));
         }
         ++n_cache;
@@ -180,10 +310,7 @@ struct Mesin {
         logit->resize(V);
         #pragma omp parallel for
         for (int j = 0; j < V; ++j) {   // proyeksi tied: xn * emb^T, urutan p naik
-            double s = 0.0;
-            const W* e = &m.emb[static_cast<size_t>(j) * D];
-            for (int p = 0; p < D; ++p) s += xn[p] * static_cast<double>(e[p]);
-            (*logit)[j] = s + static_cast<double>(m.b_out[j]);
+            (*logit)[j] = baris_titik(m.emb, j, xn.data(), D) + static_cast<double>(m.b_out[j]);
         }
     }
 
@@ -192,28 +319,32 @@ struct Mesin {
     void penuh(const std::vector<int>& jd, std::vector<double>& logit) {
         const int T = static_cast<int>(jd.size());
         const size_t TD = static_cast<size_t>(T) * D;
-        std::vector<double> X(TD), Xn(TD), G(TD), X2(TD), X2n(TD), Hd(static_cast<size_t>(T) * F);
+        using Mat = typename Simpan<W>::Mat;
+        std::vector<double> X(TD), Xn(TD), G(TD), X2(TD), X2n(TD), AO(TD), Hd(static_cast<size_t>(T) * F),
+            QA(static_cast<size_t>(H) * T * DH);
         const double skala = 1.0 / std::sqrt(static_cast<double>(DH));
         #pragma omp parallel for
         for (int t = 0; t < T; ++t)
             for (int j = 0; j < D; ++j)
-                X[t * D + j] = static_cast<double>(m.emb[static_cast<size_t>(jd[t]) * D + j]) +
-                               static_cast<double>(m.pos[static_cast<size_t>(t) * D + j]);
+                X[t * D + j] = el(m.emb, jd[t], j, D) + el(m.pos, t, j, D);
         for (size_t l = 0; l < m.blok.size(); ++l) {
             const Blok<W>& b = m.blok[l];
             #pragma omp parallel for
             for (int t = 0; t < T; ++t) layer_norm(&X[t * D], b.ln1_g.data(), b.ln1_b.data(), &Xn[t * D], D);
-            #pragma omp parallel for
-            for (int i = 0; i < T * H; ++i) {
-                int t = i / H, h = i % H;
-                kali_vm(&Xn[t * D], b.W_k[h].data(), &K[l][h][static_cast<size_t>(t) * DH], D, DH);
-                kali_vm(&Xn[t * D], b.W_v[h].data(), &Vc[l][h][static_cast<size_t>(t) * DH], D, DH);
+            {   // Q, K, V semua head sekaligus (K/V langsung ke cache: tata letak t*DH sama)
+                std::vector<TugasMM<Mat>> tg;
+                for (int h = 0; h < H; ++h) {
+                    tg.push_back({Xn.data(), &b.W_q[h], &QA[static_cast<size_t>(h) * T * DH], D, DH});
+                    tg.push_back({Xn.data(), &b.W_k[h], K[l][h].data(), D, DH});
+                    tg.push_back({Xn.data(), &b.W_v[h], Vc[l][h].data(), D, DH});
+                }
+                kali_mm(tg, T);
             }
             #pragma omp parallel for
             for (int i = 0; i < T * H; ++i) {
                 int t = i / H, h = i % H;
-                std::vector<double> q(DH), skor(t + 1);
-                kali_vm(&Xn[t * D], b.W_q[h].data(), q.data(), D, DH);
+                std::vector<double> skor(t + 1);
+                const double* q = &QA[(static_cast<size_t>(h) * T + t) * DH];
                 double maxv = 0.0;
                 for (int j = 0; j <= t; ++j) {
                     double s = 0.0;
@@ -231,18 +362,22 @@ struct Mesin {
                     G[t * D + h * DH + d] = s;
                 }
             }
+            kali_mm(std::vector<TugasMM<Mat>>{{G.data(), &b.W_o, AO.data(), D, D}}, T);
             #pragma omp parallel for
             for (int t = 0; t < T; ++t) {
-                std::vector<double> ao(D), ff(D);
-                kali_vm(&G[t * D], b.W_o.data(), ao.data(), D, D);
-                for (int j = 0; j < D; ++j) X2[t * D + j] = X[t * D + j] + ao[j];
+                for (int j = 0; j < D; ++j) X2[t * D + j] = X[t * D + j] + AO[t * D + j];
                 layer_norm(&X2[t * D], b.ln2_g.data(), b.ln2_b.data(), &X2n[t * D], D);
-                double* hid = &Hd[static_cast<size_t>(t) * F];
-                kali_vm(&X2n[t * D], b.W_ff1.data(), hid, D, F);
-                for (int j = 0; j < F; ++j) { double v = hid[j] + static_cast<double>(b.b_ff1[j]); hid[j] = v > 0.0 ? v : 0.0; }
-                kali_vm(hid, b.W_ff2.data(), ff.data(), F, D);
-                for (int j = 0; j < D; ++j) X[t * D + j] = X2[t * D + j] + (ff[j] + static_cast<double>(b.b_ff2[j]));
             }
+            kali_mm(std::vector<TugasMM<Mat>>{{X2n.data(), &b.W_ff1, Hd.data(), D, F}}, T);
+            #pragma omp parallel for
+            for (int t = 0; t < T; ++t) {
+                double* hid = &Hd[static_cast<size_t>(t) * F];
+                for (int j = 0; j < F; ++j) { double v = hid[j] + static_cast<double>(b.b_ff1[j]); hid[j] = v > 0.0 ? v : 0.0; }
+            }
+            kali_mm(std::vector<TugasMM<Mat>>{{Hd.data(), &b.W_ff2, AO.data(), F, D}}, T);   // AO dipakai ulang sbg ff
+            #pragma omp parallel for
+            for (int t = 0; t < T; ++t)
+                for (int j = 0; j < D; ++j) X[t * D + j] = X2[t * D + j] + (AO[t * D + j] + static_cast<double>(b.b_ff2[j]));
         }
         n_cache = T;
         std::vector<double> xn(D);
@@ -250,10 +385,7 @@ struct Mesin {
         logit.resize(V);
         #pragma omp parallel for
         for (int j = 0; j < V; ++j) {
-            double s = 0.0;
-            const W* e = &m.emb[static_cast<size_t>(j) * D];
-            for (int p = 0; p < D; ++p) s += xn[p] * static_cast<double>(e[p]);
-            logit[j] = s + static_cast<double>(m.b_out[j]);
+            logit[j] = baris_titik(m.emb, j, xn.data(), D) + static_cast<double>(m.b_out[j]);
         }
     }
 
@@ -325,6 +457,13 @@ static int jalan(int argc, char** argv) {
 
     // Pengambilan sampel: SALINAN generate_teks (generate_util.hpp) baris demi baris.
     std::vector<bpe::TokenId> buffer = bpe::encode(prompt, vocab);
+#ifdef GENERATE_KONTEKS   // generate_konteks.exe: argumen ke-9 opsional [konteks] (lihat generate_konteks.cpp)
+    if (argc >= 10 && argv[9][0] != '\0') {
+        std::vector<bpe::TokenId> tk = bpe::encode(std::string(argv[9]) + "\r\n", vocab);
+        tk.insert(tk.end(), buffer.begin(), buffer.end());
+        buffer.swap(tk);
+    }
+#endif
     Mesin<W> mesin(m);
     std::vector<double> logit;
     for (int langkah = 0; langkah < panjang_token; ++langkah) {
@@ -359,6 +498,7 @@ int main(int argc, char** argv) {
     const std::string presisi = (argc >= 9) ? argv[8] : "f32";
     if (presisi == "f64") return jalan<double>(argc, argv);
     if (presisi == "f32") return jalan<float>(argc, argv);
-    std::cerr << "presisi harus f32 atau f64\n";
+    if (presisi == "q") return jalan<Q8>(argc, argv);
+    std::cerr << "presisi harus f32, f64 atau q\n";
     return 1;
 }

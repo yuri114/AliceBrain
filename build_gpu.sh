@@ -10,19 +10,24 @@
 #   memuat sakelar. Engine df64 lama: PRESISI=df64 bash build_gpu.sh
 # PAKET 1 = PRODUKSI sejak 24 Des 2026 (lolos validasi run penuh, HASIL_EKSPERIMEN.md "VONIS VALIDASI PAKET 1"): PRESISI=p1 =
 #   f32 + -DGK_SIMPAN_F32 -DGK_MM_V2 (kernel v2, bobot induk/state Adam/embedding/residual float, Adam terlebur, sinkronisasi
-#   ditunda). Cap versi berakhiran "-p1". Engine FP32 sebelumnya: PRESISI=f32 (exe cadangan build_uji/lama_f32/).
+#   ditunda). Cap versi berakhiran "-p1" (exe cadangan build_uji/lama_p1/). Engine FP32: PRESISI=f32 (cadangan build_uji/lama_f32/).
+# PAKET 2 = PRODUKSI sejak 25 Des 2026 (identik bit dgn p1, HASIL_EKSPERIMEN.md "PAKET 2"): PRESISI=p2 = p1 + LayerNorm v2, atensi terlebur & digabung lintas head,
+#   arena VRAM, FFN & logit di tempat, matmul v3 (muat float4), dX/dW bersamaan di dua aliran. Identik bit dgn p1
+#   (uji_presisi 272/320 = setara p1-lawan-p1). Cap versi "-p2".
 set -u
 cd "$(dirname "$0")"
 KELUAR="${1:-.}"
 HASH="$(git rev-parse --short HEAD)"
-if [ -n "$(git status --porcelain -- engine engine_gpu tokenizer generate_util.hpp buat_sft.cpp generate_konteks.cpp)" ]; then
+if [ -n "$(git status --porcelain -- engine engine_gpu tokenizer generate_util.hpp buat_sft.cpp generate_konteks.cpp generate_ringan.cpp)" ]; then
     HASH="$HASH-dirty"
 fi
-PRESISI="${PRESISI:-p1}"
+PRESISI="${PRESISI:-p2}"
 if [ "$PRESISI" = "f32" ]; then SAKELAR="-DGK_MM_F32 -DGK_KEPALA_F32"; HASH="$HASH-f32"
 elif [ "$PRESISI" = "p1" ]; then SAKELAR="-DGK_MM_F32 -DGK_KEPALA_F32 -DGK_SIMPAN_F32 -DGK_MM_V2"; HASH="$HASH-p1"
+elif [ "$PRESISI" = "p2" ]; then SAKELAR="-DGK_MM_F32 -DGK_KEPALA_F32 -DGK_SIMPAN_F32 -DGK_MM_V2 -DGK_LN_V2 -DGK_ATN_V2 -DGK_ARENA -DGK_FFN_V2 -DGK_LOGIT_TEMPAT -DGK_MM_V3 -DGK_CABANG"; HASH="$HASH-p2"
+elif [ "$PRESISI" = "p3" ]; then SAKELAR="-DGK_MM_F32 -DGK_KEPALA_F32 -DGK_SIMPAN_F32 -DGK_MM_V2 -DGK_LN_V2 -DGK_ATN_V2 -DGK_ARENA -DGK_FFN_V2 -DGK_LOGIT_TEMPAT -DGK_MM_V3 -DGK_CABANG -DGK_PARSIAL_F32 -DGK_LN_F32"; HASH="$HASH-p3"   # CALON 25 Des: UBAH NUMERIK (LN float), wajib validasi jalankan_validasi_paket3.sh
 elif [ "$PRESISI" = "df64" ]; then SAKELAR=""
-else echo "PRESISI harus f32, p1 atau df64"; exit 1; fi
+else echo "PRESISI harus f32, p1, p2, p3 atau df64"; exit 1; fi
 mkdir -p "$KELUAR"
 gagal=0
 bangun() {  # $1 = perintah compiler (tanpa -o), $2 = sumber, $3 = nama keluaran

@@ -12,12 +12,23 @@
 // Akumulasi FP32 biasa (fmaf) = semantik GK_MM_F32; yang berubah hanya urutan penjumlahan antar-ubin split-K.
 #pragma once
 #include <cstdlib>
+#include <cstdint>
+// GK_PARSIAL_F32 (25 Des 2026, TANPA ubah numerik): parsial split-K kernel FP32 (v2/v3/bf16) = acc float, jadi disimpan float
+// (dulu dilebarkan ke double: separuh lalu lintas & ruang terbuang). Reduksi tetap double (gk_mm_reduksi_parsial<P>).
+// Kernel df64 lama (konfig 0) tetap parsial double -- nilainya sh+sl, bukan satu float.
+#ifdef GK_PARSIAL_F32
+typedef float gk_parsial_t;
+#else
+typedef double gk_parsial_t;
+#endif
+#include "gpu_mm_v3.cuh"   // -DGK_MM_V3 (25 Des 2026): k1 dgn muat float4, hasil identik bit
+#include "gpu_mm_bf16.cuh"  // -DGK_MM_BF16 (25 Des 2026, prototipe, UBAH NUMERIK): k1 lewat tensor core bf16
 
 template <int BM, int BN, int BK, int TM, int TN>
 __global__ void __launch_bounds__((BM / TM) * (BN / TN), 2)   // >= 2 blok/SM (<= 128 register)
 gk_mm_f32_v2(const float* __restrict__ a, int sa_i, int sa_q, long long strideA,
              const float* __restrict__ b, int sb_q, int sb_j, long long strideB,
-             float* __restrict__ c, double* __restrict__ parsial, long long strideC,
+             float* __restrict__ c, gk_parsial_t* __restrict__ parsial, long long strideC,
              int m, int n, int K, int S, bool akumulasi, int segL, long long segA, long long segB) {
     constexpr int NT = (BM / TM) * (BN / TN);
     constexpr int GX = BN / TN, GY = BM / TM;
@@ -94,7 +105,7 @@ gk_mm_f32_v2(const float* __restrict__ a, int sa_i, int sa_q, long long strideA,
         for (int j = 0; j < TN; ++j) {
             const int jj = jb + tx + j * GX;
             if (ii < m && jj < n) {
-                if (S > 1) parsial[((size_t)blockIdx.z) * m * n + (size_t)ii * n + jj] = (double)acc[i][j];
+                if (S > 1) parsial[((size_t)blockIdx.z) * m * n + (size_t)ii * n + jj] = (gk_parsial_t)acc[i][j];
                 else { float* C = c + z * strideC + (size_t)ii * n + jj; if (akumulasi) *C += acc[i][j]; else *C = acc[i][j]; }
             }
         }
@@ -123,6 +134,10 @@ inline int gk_pilih_konfig(int m, int n, int K, int batch) {
     return 1;
 }
 
+inline void gk_mm_f32_v2_jalan(int k, const float* a, int sa_i, int sa_q, long long strideA,
+                               const float* b, int sb_q, int sb_j, long long strideB,
+                               float* c, long long strideC, int m, int n, int K, int batch, bool akumulasi,
+                               int segL, long long segA, long long segB, int S);
 // Jalankan konfigurasi k (1..4). Split-K bila blok terlalu sedikit utk mengisi GPU (deterministik: parsial double + reduksi berurutan).
 inline void gpu_mm_f32_v2(int k, const float* a, int sa_i, int sa_q, long long strideA,
                           const float* b, int sb_q, int sb_j, long long strideB,
@@ -130,7 +145,10 @@ inline void gpu_mm_f32_v2(int k, const float* a, int sa_i, int sa_q, long long s
                           int segL, long long segA, long long segB) {
     const auto& g = GK_KONFIG_MM[k];
     const long long ubin = (long long)((m + g.bm - 1) / g.bm) * ((n + g.bn - 1) / g.bn) * batch;
-    const int SASARAN = 60;                     // ~2 blok 256 thread per SM di 30 SM
+#ifndef GK_MM_SASARAN
+#define GK_MM_SASARAN 60
+#endif
+    const int SASARAN = GK_MM_SASARAN;          // ~2 blok 256 thread per SM di 30 SM. 25 Des: 30 = sama, 120/180 = +3,4/+4,7 ms -> tetap 60
     int S = 1;
     if (ubin < SASARAN && K >= 256) S = std::max(1, std::min({(int)((SASARAN + ubin - 1) / ubin), K / 128, 16}));
     // Batas panjang reduksi FP32 per potongan (K2, 23 Des 2026): kepala dx punya K = vocab 8000; tanpa batas ini v2 memotong
@@ -140,13 +158,55 @@ inline void gpu_mm_f32_v2(int k, const float* a, int sa_i, int sa_q, long long s
 #define GK_MM_K_POTONG 512
 #endif
     S = std::max(S, std::min(16, (K + GK_MM_K_POTONG - 1) / GK_MM_K_POTONG));
-    double* parsial = (S > 1) ? gk_ruang_parsial((size_t)S * m * n * batch) : nullptr;
+#ifdef GK_PARSIAL_HEMAT
+    // 25 Des 2026: ruang parsial split-K dibatasi. Kepala dX (1024x356, K=8000, S=16) & dEmb (8000x356, K=1024, S=2) masing2
+    // butuh ~44 MiB double. Baris dipotong jadi beberapa peluncuran dgn S & pembagian K yg SAMA -> tiap elemen dihitung &
+    // direduksi persis sama (elemen tak bergantung baris lain). Hanya batch 1 (dua bentuk itu).
+#ifndef GK_PARSIAL_BATAS
+#define GK_PARSIAL_BATAS ((size_t)2 << 20)   // double (= 16 MiB)
+#endif
+    if (S > 1 && batch == 1 && (size_t)S * m * n > GK_PARSIAL_BATAS) {
+        const int mc = std::max(g.bm, (int)(GK_PARSIAL_BATAS / ((size_t)S * n)) / g.bm * g.bm);
+        for (int r0 = 0; r0 < m; r0 += mc)
+            gk_mm_f32_v2_jalan(k, a + (size_t)r0 * sa_i, sa_i, sa_q, strideA, b, sb_q, sb_j, strideB,
+                               c + (size_t)r0 * n, strideC, std::min(mc, m - r0), n, K, 1, akumulasi, segL, segA, segB, S);
+        return;
+    }
+#endif
+    gk_mm_f32_v2_jalan(k, a, sa_i, sa_q, strideA, b, sb_q, sb_j, strideB, c, strideC, m, n, K, batch, akumulasi, segL, segA, segB, S);
+}
+inline void gk_mm_f32_v2_jalan(int k, const float* a, int sa_i, int sa_q, long long strideA,
+                               const float* b, int sb_q, int sb_j, long long strideB,
+                               float* c, long long strideC, int m, int n, int K, int batch, bool akumulasi,
+                               int segL, long long segA, long long segB, int S) {
+    const auto& g = GK_KONFIG_MM[k];
+    gk_parsial_t* parsial = (S > 1) ? reinterpret_cast<gk_parsial_t*>(
+        gk_ruang_parsial(((size_t)S * m * n * batch * sizeof(gk_parsial_t) + sizeof(double) - 1) / sizeof(double))) : nullptr;
     dim3 grid((n + g.bn - 1) / g.bn, (m + g.bm - 1) / g.bm, batch * S);
 #define GK_LUNCUR(BM_, BN_, BK_, TM_, TN_) \
-    gk_mm_f32_v2<BM_, BN_, BK_, TM_, TN_><<<grid, (BM_ / TM_) * (BN_ / TN_)>>>(a, sa_i, sa_q, strideA, b, sb_q, sb_j, strideB, \
+    gk_mm_f32_v2<BM_, BN_, BK_, TM_, TN_><<<grid, (BM_ / TM_) * (BN_ / TN_), 0, GK_ALIRAN>>>(a, sa_i, sa_q, strideA, b, sb_q, sb_j, strideB, \
         c, parsial, strideC, m, n, K, S, akumulasi, segL, segA, segB)
+#ifdef GK_MM_BF16
+    if (k == 1 && gk_bf16_tahan() == 0) {
+        gk_mm_bf16_luncur(a, sa_i, sa_q, strideA, b, sb_q, sb_j, strideB, c, parsial, strideC, m, n, K, batch, S, akumulasi,
+                          segL, segA, segB, GK_ALIRAN);
+        if (S > 1) {
+            const long long total = (long long)m * n * batch;
+            gk_mm_reduksi_parsial<<<(unsigned)((total + 255) / 256), 256, 0, GK_ALIRAN>>>(parsial, c, strideC, m, n, S, batch, akumulasi);
+        }
+        return;
+    }
+#endif
     switch (k) {
+#ifdef GK_MM_V3   // v3 bila minimal satu operand bisa dimuat float4; dua-duanya skalar -> kernel v2 (v3<0,0> spill register)
+        case 1: if (gk_v3_jalur(a, sa_i, sa_q, strideA, m, K, segL) || gk_v3_jalur(b, sb_j, sb_q, strideB, n, K, segL))
+                    gk_mm_f32_v3_luncur(a, sa_i, sa_q, strideA, b, sb_q, sb_j, strideB, c, parsial, strideC, m, n, K, batch, S,
+                                        akumulasi, segL, segA, segB);
+                else GK_LUNCUR(128, 128, 8, 8, 8);
+                break;
+#else
         case 1: GK_LUNCUR(128, 128, 8, 8, 8); break;
+#endif
         case 2: GK_LUNCUR(128, 64, 16, 8, 4); break;
         case 3: GK_LUNCUR(64, 128, 16, 4, 8); break;
         default: GK_LUNCUR(64, 64, 16, 4, 4); break;
@@ -154,6 +214,6 @@ inline void gpu_mm_f32_v2(int k, const float* a, int sa_i, int sa_q, long long s
 #undef GK_LUNCUR
     if (S > 1) {
         const long long total = (long long)m * n * batch;
-        gk_mm_reduksi_parsial<<<(unsigned)((total + 255) / 256), 256>>>(parsial, c, strideC, m, n, S, batch, akumulasi);
+        gk_mm_reduksi_parsial<<<(unsigned)((total + 255) / 256), 256, 0, GK_ALIRAN>>>(parsial, c, strideC, m, n, S, batch, akumulasi);
     }
 }

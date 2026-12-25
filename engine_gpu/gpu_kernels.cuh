@@ -107,6 +107,9 @@ static inline dim3 gk_grid1d(int n, int threads) {
 static inline dim3 gk_grid2d(int rows, int cols, dim3 block) {
     return dim3((cols + block.x - 1) / block.x, (rows + block.y - 1) / block.y);
 }
+#include "gpu_ln_v2.cuh"   // LayerNorm v2 (-DGK_LN_V2, 25 Des 2026)
+#include "gpu_atensi_v2.cuh"   // atensi scale+mask+softmax terlebur (-DGK_ATN_V2, 25 Des 2026)
+#include "gpu_ffn_v2.cuh"      // FFN di tempat, hemat memori (-DGK_FFN_V2, 25 Des 2026)
 
 // ============================================================================
 // matmul -- REUSE logika k_forward/k_backward_da/k_backward_db dari
@@ -282,10 +285,10 @@ __global__ void gk_add_backward(const float* dc, float* da, float* db, int m, in
         atomicAdd(&db[(b_rows == 1 ? 0 : i) * n + j], dc[idx]);
     }
 }
-inline void gpu_add_forward(const float* a, const float* b, float* c, int m, int n, int b_rows) {
+inline void gpu_add_forward(const float* a, const float* b, float* c, int m, int n, int b_rows) { GK_JAM("lain: add_forward");
     gk_add_forward<<<gk_grid1d(m * n, 256), 256>>>(a, b, c, m, n, b_rows);
 }
-inline void gpu_add_backward(const float* dc, float* da, float* db, int m, int n, int b_rows) {
+inline void gpu_add_backward(const float* dc, float* da, float* db, int m, int n, int b_rows) { GK_JAM("lain: add_backward");
     gk_add_backward<<<gk_grid1d(m * n, 256), 256>>>(dc, da, db, m, n, b_rows);
 }
 
@@ -300,10 +303,10 @@ __global__ void gk_scale_backward(const float* dc, float skalar, float* da, int 
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < total) da[idx] += dc[idx] * skalar;
 }
-inline void gpu_scale_forward(const float* a, float skalar, float* c, int total) {
+inline void gpu_scale_forward(const float* a, float skalar, float* c, int total) { GK_JAM("lain: scale_forward");
     gk_scale_forward<<<gk_grid1d(total, 256), 256>>>(a, skalar, c, total);
 }
-inline void gpu_scale_backward(const float* dc, float skalar, float* da, int total) {
+inline void gpu_scale_backward(const float* dc, float skalar, float* da, int total) { GK_JAM("lain: scale_backward");
     gk_scale_backward<<<gk_grid1d(total, 256), 256>>>(dc, skalar, da, total);
 }
 
@@ -318,10 +321,10 @@ __global__ void gk_relu_backward(const float* dc, const float* a, float* da, int
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < total) da[idx] += dc[idx] * (a[idx] > 0.0f ? 1.0f : 0.0f);
 }
-inline void gpu_relu_forward(const float* a, float* c, int total) {
+inline void gpu_relu_forward(const float* a, float* c, int total) { GK_JAM("lain: relu_forward");
     gk_relu_forward<<<gk_grid1d(total, 256), 256>>>(a, c, total);
 }
-inline void gpu_relu_backward(const float* dc, const float* a, float* da, int total) {
+inline void gpu_relu_backward(const float* dc, const float* a, float* da, int total) { GK_JAM("lain: relu_backward");
     gk_relu_backward<<<gk_grid1d(total, 256), 256>>>(dc, a, da, total);
 }
 
@@ -387,10 +390,10 @@ __global__ void gk_softmax_backward(const float* dc, const float* c, float* da, 
         da[i * n + j] += static_cast<float>(cj * (static_cast<double>(dc[i * n + j]) - S));
     }
 }
-inline void gpu_softmax_forward(const float* a, float* c, int m, int n) {
+inline void gpu_softmax_forward(const float* a, float* c, int m, int n) { GK_JAM("lain: softmax_forward");
     gk_softmax_forward<<<gk_grid1d(m, 64), 64>>>(a, c, m, n);
 }
-inline void gpu_softmax_backward(const float* dc, const float* c, float* da, int m, int n) {
+inline void gpu_softmax_backward(const float* dc, const float* c, float* da, int m, int n) { GK_JAM("lain: softmax_backward");
     gk_softmax_backward<<<gk_grid1d(m, 64), 64>>>(dc, c, da, m, n);
 }
 
@@ -591,10 +594,10 @@ __global__ void gk_copy_from_cols(const float* ddst, float* dsrc, int m, int d_h
         dsrc[idx] += ddst[i * n_total + col_offset + j];
     }
 }
-inline void gpu_copy_into_cols(const float* src, float* dst, int m, int d_head, int n_total, int col_offset) {
+inline void gpu_copy_into_cols(const float* src, float* dst, int m, int d_head, int n_total, int col_offset) { GK_JAM("lain: copy_into_cols");
     gk_copy_into_cols<<<gk_grid1d(m * d_head, 256), 256>>>(src, dst, m, d_head, n_total, col_offset);
 }
-inline void gpu_copy_from_cols(const float* ddst, float* dsrc, int m, int d_head, int n_total, int col_offset) {
+inline void gpu_copy_from_cols(const float* ddst, float* dsrc, int m, int d_head, int n_total, int col_offset) { GK_JAM("lain: copy_from_cols");
     gk_copy_from_cols<<<gk_grid1d(m * d_head, 256), 256>>>(ddst, dsrc, m, d_head, n_total, col_offset);
 }
 
@@ -829,10 +832,10 @@ inline void gpu_scale_inplace_d_dev(gk_r* buf, const double* skala, int n) {
 // bikin (dipakai berulang tiap step, gak di-upload ulang -- eliminasi
 // ping-pong tambahan di luar W_out).
 // ============================================================================
-inline void gpu_zero(float* buf, int total) {
+inline void gpu_zero(float* buf, int total) { GK_JAM("lain: zero");
     CUDA_CHECK(cudaMemset(buf, 0, sizeof(float) * static_cast<size_t>(total)));
 }
-inline void gpu_zero_d(gk_r* buf, int total) {
+inline void gpu_zero_d(gk_r* buf, int total) { GK_JAM("lain: zero_d");
     CUDA_CHECK(cudaMemset(buf, 0, sizeof(gk_r) * static_cast<size_t>(total)));
 }
 
@@ -878,7 +881,10 @@ __global__ void gk_layernorm_forward_din(const gk_r* a, const float* gamma, cons
     }
 }
 inline void gpu_layernorm_forward_din(const gk_r* a, const float* gamma, const float* beta,
-                                       float* c, float* invstd_arr, float* xhat, int m, int n) {
+                                       float* c, float* invstd_arr, float* xhat, int m, int n) { GK_JAM("lain: layernorm_forward_din");
+#ifdef GK_LN_V2
+    gk_ln_fwd_v2_luncur<gk_r, float>(a, gamma, beta, c, invstd_arr, xhat, m, n); return;
+#endif
     gk_layernorm_forward_din<<<gk_grid1d(m, 64), 64>>>(a, gamma, beta, c, invstd_arr, xhat, m, n, 1e-5f);
 }
 // Backward layer_norm, versi OUTPUT (da) double -- dgamma/dbeta gak berubah
@@ -901,7 +907,10 @@ __global__ void gk_layernorm_backward_da_dout(const float* dc, const float* gamm
 }
 inline void gpu_layernorm_backward_dout(const float* dc, const float* gamma, const float* xhat,
                                          const float* invstd_arr, gk_r* da, float* dgamma, float* dbeta,
-                                         int m, int n) {
+                                         int m, int n) { GK_JAM("lain: layernorm_backward_dout");
+#ifdef GK_LN_V2
+    gk_ln_bwd_v2_luncur<float>(dc, gamma, xhat, invstd_arr, da, dgamma, dbeta, m, n); return;
+#endif
     gk_layernorm_backward_gamma_beta<<<gk_grid1d(n, 64), 64>>>(dc, xhat, dgamma, dbeta, m, n);
     gk_layernorm_backward_da_dout<<<gk_grid1d(m, 64), 64>>>(dc, gamma, xhat, invstd_arr, da, m, n);
 }
@@ -917,10 +926,10 @@ __global__ void gk_add_mixed_backward(const gk_r* dc, gk_r* da, float* db, int t
     if (idx < total) { da[idx] = static_cast<gk_r>(static_cast<double>(da[idx]) + static_cast<double>(dc[idx]));
                        db[idx] += static_cast<float>(dc[idx]); }
 }
-inline void gpu_add_mixed_forward(const gk_r* a, const float* b, gk_r* c, int total) {
+inline void gpu_add_mixed_forward(const gk_r* a, const float* b, gk_r* c, int total) { GK_JAM("lain: add_mixed_forward");
     gk_add_mixed_forward<<<gk_grid1d(total, 256), 256>>>(a, b, c, total);
 }
-inline void gpu_add_mixed_backward(const gk_r* dc, gk_r* da, float* db, int total) {
+inline void gpu_add_mixed_backward(const gk_r* dc, gk_r* da, float* db, int total) { GK_JAM("lain: add_mixed_backward");
     gk_add_mixed_backward<<<gk_grid1d(total, 256), 256>>>(dc, da, db, total);
 }
 
@@ -1051,12 +1060,18 @@ __global__ void gk_layernorm_backward_da_dd(const gk_r* dc, const float* gamma, 
     }
 }
 inline void gpu_layernorm_forward_dd(const gk_r* a, const float* gamma, const float* beta,
-                                      gk_r* c, float* invstd_arr, float* xhat, int m, int n) {
+                                      gk_r* c, float* invstd_arr, float* xhat, int m, int n) { GK_JAM("lain: layernorm_forward_dd");
+#ifdef GK_LN_V2
+    gk_ln_fwd_v2_luncur<gk_r, gk_r>(a, gamma, beta, c, invstd_arr, xhat, m, n); return;
+#endif
     gk_layernorm_forward_dd<<<gk_grid1d(m, 64), 64>>>(a, gamma, beta, c, invstd_arr, xhat, m, n, 1e-5f);
 }
 inline void gpu_layernorm_backward_dd(const gk_r* dc, const float* gamma, const float* xhat,
                                        const float* invstd_arr, gk_r* da, float* dgamma, float* dbeta,
-                                       int m, int n) {
+                                       int m, int n) { GK_JAM("lain: layernorm_backward_dd");
+#ifdef GK_LN_V2
+    gk_ln_bwd_v2_luncur<gk_r>(dc, gamma, xhat, invstd_arr, da, dgamma, dbeta, m, n); return;
+#endif
     gk_layernorm_backward_gamma_beta_ddc<<<gk_grid1d(n, 64), 64>>>(dc, xhat, dgamma, dbeta, m, n);
     gk_layernorm_backward_da_dd<<<gk_grid1d(m, 64), 64>>>(dc, gamma, xhat, invstd_arr, da, m, n);
 }
@@ -1471,10 +1486,10 @@ __global__ void gk_add_mask_batched_backward(const float* dc, float* da, int tot
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < total) da[idx] += dc[idx];
 }
-inline void gpu_add_mask_batched_forward(const float* a, const float* mask, float* c, int rows, int T) {
+inline void gpu_add_mask_batched_forward(const float* a, const float* mask, float* c, int rows, int T) { GK_JAM("lain: add_mask_batched_forward");
     gk_add_mask_batched_forward<<<gk_grid1d(rows * T, 256), 256>>>(a, mask, c, rows, T);
 }
-inline void gpu_add_mask_batched_backward(const float* dc, float* da, int total) {
+inline void gpu_add_mask_batched_backward(const float* dc, float* da, int total) { GK_JAM("lain: add_mask_batched_backward");
     gk_add_mask_batched_backward<<<gk_grid1d(total, 256), 256>>>(dc, da, total);
 }
 __global__ void gk_embed_forward_tied_rows(const gk_r* emb_karakter, const float* emb_posisi,
@@ -1496,11 +1511,11 @@ __global__ void gk_embed_backward_tied_rows(const gk_r* dX, const int* token_id,
     }
 }
 inline void gpu_embed_forward_tied_rows(const gk_r* emb_karakter, const float* emb_posisi,
-                                         const int* token_id, gk_r* X, int rows, int T, int d_model) {
+                                         const int* token_id, gk_r* X, int rows, int T, int d_model) { GK_JAM("lain: embed_forward_tied_rows");
     gk_embed_forward_tied_rows<<<gk_grid1d(rows * d_model, 256), 256>>>(emb_karakter, emb_posisi, token_id, X, rows, T, d_model);
 }
 inline void gpu_embed_backward_tied_rows(const gk_r* dX, const int* token_id, gk_r* d_emb_karakter,
-                                          float* d_emb_posisi, int rows, int T, int d_model) {
+                                          float* d_emb_posisi, int rows, int T, int d_model) { GK_JAM("lain: embed_backward_tied_rows");
     gk_embed_backward_tied_rows<<<gk_grid1d(rows * d_model, 256), 256>>>(dX, token_id, d_emb_karakter, d_emb_posisi, rows, T, d_model);
 }
 

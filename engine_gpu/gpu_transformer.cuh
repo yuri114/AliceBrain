@@ -12,6 +12,7 @@
 // loss (scalar) di akhir.
 #pragma once
 #include "gpu_kernels.cuh"
+#include "gpu_arena.cuh"
 #include "../engine/model.hpp"
 #include <vector>
 #include <cmath>
@@ -39,16 +40,16 @@ struct GpuParam { gk_r* val_master = nullptr; float* val = nullptr; float* grad 
 // val/grad boleh menunjuk ke dalam buffer bersama (gabung Q/K/V, 22 Des 2026); master & state Adam tetap sendiri-sendiri.
 inline GpuParam alloc_param(int size, float* val_di = nullptr, float* grad_di = nullptr) {
     GpuParam p; p.size = size;
-    if (val_di) p.val = val_di; else CUDA_CHECK(cudaMalloc(&p.val, sizeof(float) * size));
-    if (grad_di) p.grad = grad_di; else CUDA_CHECK(cudaMalloc(&p.grad, sizeof(float) * size));
+    if (val_di) p.val = val_di; else CUDA_CHECK(gk_tetap(&p.val, sizeof(float) * size));
+    if (grad_di) p.grad = grad_di; else CUDA_CHECK(gk_tetap(&p.grad, sizeof(float) * size));
 #ifdef GK_SIMPAN_F32
     p.val_master = p.val;
 #else
-    CUDA_CHECK(cudaMalloc(&p.val_master, sizeof(double) * size));
+    CUDA_CHECK(gk_tetap(&p.val_master, sizeof(double) * size));
 #endif
-    CUDA_CHECK(cudaMalloc(&p.akum, sizeof(gk_r) * size));
+    CUDA_CHECK(gk_tetap(&p.akum, sizeof(gk_r) * size));
     CUDA_CHECK(cudaMemset(p.akum, 0, sizeof(gk_r) * size));
-    CUDA_CHECK(cudaMalloc(&p.m, sizeof(gk_r) * size));
+    CUDA_CHECK(gk_tetap(&p.m, sizeof(gk_r) * size));
     CUDA_CHECK(cudaMemset(p.m, 0, sizeof(gk_r) * size));
     return p;
 }
@@ -81,11 +82,11 @@ inline void param_adam_step(GpuParam& p, double lr, int langkah_t, double weight
 struct GpuParamD { gk_r* val = nullptr; gk_r* grad = nullptr; gk_r* akum = nullptr; gk_r* m = nullptr; int size = 0; };
 inline GpuParamD alloc_param_d(int size) {
     GpuParamD p; p.size = size;
-    CUDA_CHECK(cudaMalloc(&p.val, sizeof(gk_r) * size));
-    CUDA_CHECK(cudaMalloc(&p.grad, sizeof(gk_r) * size));
-    CUDA_CHECK(cudaMalloc(&p.akum, sizeof(gk_r) * size));
+    CUDA_CHECK(gk_tetap(&p.val, sizeof(gk_r) * size));
+    CUDA_CHECK(gk_tetap(&p.grad, sizeof(gk_r) * size));
+    CUDA_CHECK(gk_tetap(&p.akum, sizeof(gk_r) * size));
     CUDA_CHECK(cudaMemset(p.akum, 0, sizeof(gk_r) * size));
-    CUDA_CHECK(cudaMalloc(&p.m, sizeof(gk_r) * size));
+    CUDA_CHECK(gk_tetap(&p.m, sizeof(gk_r) * size));
     CUDA_CHECK(cudaMemset(p.m, 0, sizeof(gk_r) * size));
     return p;
 }
@@ -97,11 +98,11 @@ inline void param_adam_step_d(GpuParamD& p, double lr, int langkah_t, double wei
 struct Buf { float* val = nullptr; float* grad = nullptr; int size = 0; };
 inline Buf alloc_buf(int size) {
     Buf b; b.size = size;
-    CUDA_CHECK(cudaMalloc(&b.val, sizeof(float) * size));
-    CUDA_CHECK(cudaMalloc(&b.grad, sizeof(float) * size));
+    CUDA_CHECK(gk_tetap(&b.val, sizeof(float) * size));
+    CUDA_CHECK(gk_tetap(&b.grad, sizeof(float) * size));
     return b;
 }
-inline void buf_zero_grad(Buf& b) { CUDA_CHECK(cudaMemset(b.grad, 0, sizeof(float) * b.size)); }
+inline void buf_zero_grad(Buf& b) { GK_JAM("lain: buf_zero_grad"); CUDA_CHECK(cudaMemset(b.grad, 0, sizeof(float) * b.size)); }
 
 // DBuf -- versi DOUBLE dari Buf, dipakai KHUSUS buat nilai di "jalur residual"
 // (X0, X2, X_out antar block) -- lihat komentar besar di gpu_kernels.cuh
@@ -111,11 +112,11 @@ inline void buf_zero_grad(Buf& b) { CUDA_CHECK(cudaMemset(b.grad, 0, sizeof(floa
 struct DBuf { gk_r* val = nullptr; gk_r* grad = nullptr; int size = 0; };
 inline DBuf alloc_dbuf(int size) {
     DBuf b; b.size = size;
-    CUDA_CHECK(cudaMalloc(&b.val, sizeof(gk_r) * size));
-    CUDA_CHECK(cudaMalloc(&b.grad, sizeof(gk_r) * size));
+    CUDA_CHECK(gk_tetap(&b.val, sizeof(gk_r) * size));
+    CUDA_CHECK(gk_tetap(&b.grad, sizeof(gk_r) * size));
     return b;
 }
-inline void dbuf_zero_grad(DBuf& b) { CUDA_CHECK(cudaMemset(b.grad, 0, sizeof(gk_r) * b.size)); }
+inline void dbuf_zero_grad(DBuf& b) { GK_JAM("lain: dbuf_zero_grad"); CUDA_CHECK(cudaMemset(b.grad, 0, sizeof(gk_r) * b.size)); }
 
 // ============================================================================
 // GpuBlock -- satu TransformerBlock, cache SEMUA nilai antara forward yang
@@ -129,6 +130,9 @@ struct GpuBlock {
     // tiap matriks d_model x d_head persis seperti sebelumnya -> checkpoint & berkas state tak berubah. Buffer Q/K/V juga
     // bersebelahan dgn urutan yang sama -> proyeksi 3H head = satu matmul ber-batch.
     float *Wqkv_val = nullptr, *Wqkv_grad = nullptr, *QKV_val = nullptr, *QKV_grad = nullptr;
+    // ATENSI v2 (25 Des 2026, -DGK_ATN_V2): mm_qk / attn_w / head_out ke-H head BERSEBELAHAN ([h][urutan][..]) -> matmul kecil &
+    // softmax atensi semua head dlm SATU peluncuran (z = head x urutan). Buf per head = tampilan ke dalam blok ini.
+    float *ATT_val = nullptr, *ATT_grad = nullptr, *AW_val = nullptr, *AW_grad = nullptr, *HO_val = nullptr, *HO_grad = nullptr;
     GpuParam Wo, ln1_g, ln1_b, ln2_g, ln2_b, Wff1, bff1, Wff2, bff2;
 
     Buf X_norm1;
@@ -154,8 +158,8 @@ inline GpuBlock buat_gpu_block(int d_model, int n_head, int d_ff, int panjang, i
     const int R = batch * panjang;           // baris total
     {
         const size_t w = (size_t)d_model * d_head, q = (size_t)R * d_head, n3 = 3 * (size_t)n_head;
-        CUDA_CHECK(cudaMalloc(&b.Wqkv_val, sizeof(float) * w * n3)); CUDA_CHECK(cudaMalloc(&b.Wqkv_grad, sizeof(float) * w * n3));
-        CUDA_CHECK(cudaMalloc(&b.QKV_val, sizeof(float) * q * n3));  CUDA_CHECK(cudaMalloc(&b.QKV_grad, sizeof(float) * q * n3));
+        CUDA_CHECK(gk_tetap(&b.Wqkv_val, sizeof(float) * w * n3)); CUDA_CHECK(gk_tetap(&b.Wqkv_grad, sizeof(float) * w * n3));
+        CUDA_CHECK(gk_tetap(&b.QKV_val, sizeof(float) * q * n3));  CUDA_CHECK(gk_tetap(&b.QKV_grad, sizeof(float) * q * n3));
         auto pw = [&](int z) { return alloc_param(d_model * d_head, b.Wqkv_val + z * w, b.Wqkv_grad + z * w); };
         auto pb = [&](int z) { Buf x; x.size = R * d_head; x.val = b.QKV_val + z * q; x.grad = b.QKV_grad + z * q; return x; };
         for (int h = 0; h < n_head; ++h) {
@@ -170,30 +174,55 @@ inline GpuBlock buat_gpu_block(int d_model, int n_head, int d_ff, int panjang, i
     b.Wff2 = alloc_param(d_ff * d_model); b.bff2 = alloc_param(d_model);
 
     b.X_norm1 = alloc_buf(R * d_model);
-    CUDA_CHECK(cudaMalloc(&b.invstd1, sizeof(float) * R));
-    CUDA_CHECK(cudaMalloc(&b.xhat1, sizeof(float) * R * d_model));
+    CUDA_CHECK(gk_tetap(&b.invstd1, sizeof(float) * R));
+    CUDA_CHECK(gk_tetap(&b.xhat1, sizeof(float) * R * d_model));
+#ifdef GK_ATN_V2
+    {
+        const size_t tt = (size_t)batch * panjang * panjang, ho = (size_t)R * d_head;
+        // SATU cudaMalloc utk keenamnya: alokasi >1 MiB dibulatkan ke halaman 2 MiB -> enam alokasi terpisah boros ~4 MiB/blok.
+        float* p = nullptr;
+        CUDA_CHECK(gk_tetap(&p, sizeof(float) * (4 * tt + 2 * ho) * n_head));
+        b.ATT_val = p; b.ATT_grad = b.ATT_val + tt * n_head; b.AW_val = b.ATT_grad + tt * n_head;
+        b.AW_grad = b.AW_val + tt * n_head; b.HO_val = b.AW_grad + tt * n_head; b.HO_grad = b.HO_val + ho * n_head;
+        auto tampil = [](float* v, float* g, size_t n) { Buf x; x.size = (int)n; x.val = v; x.grad = g; return x; };
+        for (int h = 0; h < n_head; ++h) {   // KT/scores/scores_masked tak dipakai jalur ini -> tak dialokasikan
+            b.mm_qk.push_back(tampil(b.ATT_val + h * tt, b.ATT_grad + h * tt, tt));
+            b.attn_w.push_back(tampil(b.AW_val + h * tt, b.AW_grad + h * tt, tt));
+            b.head_out.push_back(tampil(b.HO_val + h * ho, b.HO_grad + h * ho, ho));
+        }
+    }
+    for (int h = 0; h < 0; ++h) {
+#else
     for (int h = 0; h < n_head; ++h) {
+#endif
         b.KT.push_back(alloc_buf(batch * d_head * panjang));
         b.mm_qk.push_back(alloc_buf(batch * panjang * panjang));
+#ifndef GK_ATN_V2   // atensi v2: scale+mask+softmax satu kernel, buffer perantara tak diperlukan
         b.scores.push_back(alloc_buf(batch * panjang * panjang));
         b.scores_masked.push_back(alloc_buf(batch * panjang * panjang));
+#endif
         b.attn_w.push_back(alloc_buf(batch * panjang * panjang));
         b.head_out.push_back(alloc_buf(R * d_head));
     }
     b.concat = alloc_buf(R * d_model);
     b.attn_out = alloc_buf(R * d_model);
     b.X2 = alloc_dbuf(R * d_model);
-    CUDA_CHECK(cudaMalloc(&b.invstd2, sizeof(float) * R));
-    CUDA_CHECK(cudaMalloc(&b.xhat2, sizeof(float) * R * d_model));
+    CUDA_CHECK(gk_tetap(&b.invstd2, sizeof(float) * R));
+    CUDA_CHECK(gk_tetap(&b.xhat2, sizeof(float) * R * d_model));
     b.X2_norm = alloc_buf(R * d_model);
+#ifdef GK_FFN_V2   // FFN di tempat (gpu_ffn_v2.cuh): tiga buffer d_ff jadi satu, dua buffer d_model jadi satu
+    b.ff_hidden = alloc_buf(R * d_ff); b.ff_lin1 = b.ff_hidden; b.ff_pre = b.ff_hidden;
+    b.ff_lin2 = alloc_buf(R * d_model); b.ff_out = b.ff_lin2;
+#else
     b.ff_lin1 = alloc_buf(R * d_ff);
     b.ff_pre = alloc_buf(R * d_ff);
     b.ff_hidden = alloc_buf(R * d_ff);
     b.ff_lin2 = alloc_buf(R * d_model);
     b.ff_out = alloc_buf(R * d_model);
-    CUDA_CHECK(cudaMalloc(&b.X_out, sizeof(gk_r) * R * d_model));
-    CUDA_CHECK(cudaMalloc(&b.dX_in, sizeof(gk_r) * R * d_model));
-    CUDA_CHECK(cudaMalloc(&b.mask_grad_scratch, sizeof(float) * panjang * panjang));
+#endif
+    CUDA_CHECK(gk_tetap(&b.X_out, sizeof(gk_r) * R * d_model));
+    CUDA_CHECK(gk_tetap(&b.dX_in, sizeof(gk_r) * R * d_model));
+    CUDA_CHECK(gk_tetap(&b.mask_grad_scratch, sizeof(float) * panjang * panjang));
     return b;
 }
 
@@ -238,7 +267,21 @@ inline void forward_block(GpuBlock& blk, const gk_r* X_in, const float* mask, in
     gpu_mm_df64(blk.X_norm1.val, d_model, 1, 0, blk.Wqkv_val, d_head, 1, (long long)d_model * d_head,
                 blk.QKV_val, (long long)blk.batch * panjang * d_head, R, d_head, d_model, 3 * n_head, false);   // jarak z = KAPASITAS
 #endif
-    for (int h = 0; h < n_head; ++h) {
+    bool atn_gabung = false;
+#ifdef GK_ATN_V2
+    atn_gabung = (n_seq == blk.batch);   // batch penuh: jarak antar-head = n_seq urutan -> satu jarak z seragam
+    if (atn_gabung) {
+        const long long sTd = (long long)panjang * d_head, q = (long long)blk.batch * panjang * d_head;
+        const int Z = n_head * n_seq;
+        gpu_mm_df64(blk.QKV_val, d_head, 1, sTd, blk.QKV_val + n_head * q, 1, d_head, sTd,                // S = Q K^T
+                    blk.ATT_val, TT, panjang, panjang, d_head, Z, false);
+        gpu_atn_maju_v2(blk.ATT_val, mask, blk.AW_val, scale, n_head * R, panjang, panjang);
+        gpu_mm_df64(blk.AW_val, panjang, 1, TT, blk.QKV_val + 2 * n_head * q, d_head, 1, sTd,              // head_out = attn_w V
+                    blk.HO_val, sTd, panjang, d_head, panjang, Z, false);
+        for (int h = 0; h < n_head; ++h) gpu_copy_into_cols(blk.head_out[h].val, blk.concat.val, R, d_head, d_model, h * d_head);
+    }
+#endif
+    for (int h = 0; !atn_gabung && h < n_head; ++h) {
 #ifdef GK_BLOK_DOUBLE
         for (int s = 0; s < n_seq; ++s) {
             const int ob = s * panjang * d_head, ot = s * TT;
@@ -252,9 +295,13 @@ inline void forward_block(GpuBlock& blk, const gk_r* X_in, const float* mask, in
                     blk.K[h].val, 1, d_head, (long long)panjang * d_head,
                     blk.mm_qk[h].val, TT, panjang, panjang, d_head, n_seq, false);
 #endif
+#ifdef GK_ATN_V2
+        gpu_atn_maju_v2(blk.mm_qk[h].val, mask, blk.attn_w[h].val, scale, R, panjang, panjang);
+#else
         gpu_scale_forward(blk.mm_qk[h].val, scale, blk.scores[h].val, n_seq * TT);
         gpu_add_mask_batched_forward(blk.scores[h].val, mask, blk.scores_masked[h].val, R, panjang);
         gpu_softmax_forward(blk.scores_masked[h].val, blk.attn_w[h].val, R, panjang);
+#endif
 #ifdef GK_BLOK_DOUBLE
         for (int s = 0; s < n_seq; ++s) {
             const int ob = s * panjang * d_head, ot = s * TT;
@@ -299,24 +346,50 @@ inline void backward_block(GpuBlock& blk, const gk_r* X_in, const gk_r* dXout_in
     gpu_zero_d(dX_in_result, R * d_model);
     dbuf_zero_grad(blk.X2); buf_zero_grad(blk.attn_out); buf_zero_grad(blk.concat);
     buf_zero_grad(blk.X_norm1); buf_zero_grad(blk.X2_norm);
+#ifdef GK_FFN_V2
+    buf_zero_grad(blk.ff_hidden); buf_zero_grad(blk.ff_lin2);   // ff_lin1/ff_pre & ff_out = buffer yg sama
+#else
     buf_zero_grad(blk.ff_lin1); buf_zero_grad(blk.ff_pre); buf_zero_grad(blk.ff_hidden);
     buf_zero_grad(blk.ff_lin2); buf_zero_grad(blk.ff_out);
+#endif
+#ifdef GK_ATN_V2
+    {   // blok bersebelahan -> satu memset per buffer (= menolkan tiap Buf per head)
+        const size_t tt = (size_t)blk.batch * panjang * panjang, ho = (size_t)blk.batch * panjang * d_head;
+        CUDA_CHECK(cudaMemset(blk.QKV_grad, 0, sizeof(float) * 3 * n_head * ho));
+        CUDA_CHECK(cudaMemset(blk.ATT_grad, 0, sizeof(float) * n_head * tt));
+        CUDA_CHECK(cudaMemset(blk.AW_grad, 0, sizeof(float) * n_head * tt));
+        CUDA_CHECK(cudaMemset(blk.HO_grad, 0, sizeof(float) * n_head * ho));
+    }
+    for (int h = 0; h < 0; ++h) {
+#else
     for (int h = 0; h < n_head; ++h) {
+#endif
         buf_zero_grad(blk.Q[h]); buf_zero_grad(blk.K[h]); buf_zero_grad(blk.V[h]);
-        buf_zero_grad(blk.KT[h]); buf_zero_grad(blk.mm_qk[h]); buf_zero_grad(blk.scores[h]);
-        buf_zero_grad(blk.scores_masked[h]); buf_zero_grad(blk.attn_w[h]); buf_zero_grad(blk.head_out[h]);
+        buf_zero_grad(blk.KT[h]); buf_zero_grad(blk.mm_qk[h]);
+#ifndef GK_ATN_V2   // v2 tak punya buffer perantara scores/scores_masked
+        buf_zero_grad(blk.scores[h]); buf_zero_grad(blk.scores_masked[h]);
+#endif
+        buf_zero_grad(blk.attn_w[h]); buf_zero_grad(blk.head_out[h]);
     }
 
     // X_out = tambah(X2, ff_out) -- campuran double(X2)+float(ff_out)
     gpu_add_mixed_backward(dXout_incoming, blk.X2.grad, blk.ff_out.grad, R * d_model);
     // ff_out = tambah(ff_lin2, bff2)
+#ifdef GK_FFN_V2
+    gpu_ffn_bias_mundur_v2(blk.ff_out.grad, blk.bff2.grad, R, d_model);
+#else
     gpu_add_backward(blk.ff_out.grad, blk.ff_lin2.grad, blk.bff2.grad, R, d_model, 1);
+#endif
     // ff_lin2 = matmul(ff_hidden, Wff2)
     gpu_matmul_backward(blk.ff_hidden.val, blk.Wff2.val, blk.ff_lin2.grad, blk.ff_hidden.grad, blk.Wff2.grad, R, d_ff, d_model);
     // ff_hidden = relu(ff_pre)
+#ifdef GK_FFN_V2   // relu-mundur + bias-mundur di tempat; topeng dari ff_hidden
+    gpu_ffn_relu_bias_mundur_v2(blk.ff_hidden.grad, blk.ff_hidden.val, blk.bff1.grad, R, d_ff);
+#else
     gpu_relu_backward(blk.ff_hidden.grad, blk.ff_pre.val, blk.ff_pre.grad, R * d_ff);
     // ff_pre = tambah(ff_lin1, bff1)
     gpu_add_backward(blk.ff_pre.grad, blk.ff_lin1.grad, blk.bff1.grad, R, d_ff, 1);
+#endif
     // ff_lin1 = matmul(X2_norm, Wff1)
     gpu_matmul_backward(blk.X2_norm.val, blk.Wff1.val, blk.ff_lin1.grad, blk.X2_norm.grad, blk.Wff1.grad, R, d_model, d_ff);
     // X2_norm = layer_norm(X2, ln2) -> kontribusi ke-2 buat dX2 (akumulasi, X2 double)
@@ -327,7 +400,31 @@ inline void backward_block(GpuBlock& blk, const gk_r* X_in, const gk_r* dXout_in
     // attn_out = matmul(concat, Wo)
     gpu_matmul_backward(blk.concat.val, blk.Wo.val, blk.attn_out.grad, blk.concat.grad, blk.Wo.grad, R, d_model, d_model);
 
-    for (int h = 0; h < n_head; ++h) {
+    bool atn_gabung = false;
+#ifdef GK_ATN_V2
+    atn_gabung = (n_seq == blk.batch);
+    if (atn_gabung) {   // urutan antar-head berubah, tapi tiap head menulis buffer miliknya sendiri -> hasil sama
+        const long long sTd = (long long)panjang * d_head, q = (long long)blk.batch * panjang * d_head;
+        const int Z = n_head * n_seq;
+        for (int h = 0; h < n_head; ++h) gpu_copy_from_cols(blk.concat.grad, blk.head_out[h].grad, R, d_head, d_model, h * d_head);
+        gk_cabang_mulai();
+        gpu_mm_df64(blk.AW_val, 1, panjang, TT, blk.HO_grad, d_head, 1, sTd,                               // dV += attn_w^T dHO
+                    blk.QKV_grad + 2 * n_head * q, sTd, panjang, d_head, panjang, Z, true);
+        gk_cabang_utama();
+        gpu_mm_df64(blk.HO_grad, d_head, 1, sTd, blk.QKV_val + 2 * n_head * q, 1, d_head, sTd,            // d attn_w += dHO V^T
+                    blk.AW_grad, TT, panjang, panjang, d_head, Z, true);
+        gk_cabang_gabung();
+        gpu_atn_mundur_v2(blk.AW_grad, blk.AW_val, blk.ATT_grad, scale, n_head * R, panjang);
+        gk_cabang_mulai();
+        gpu_mm_df64(blk.ATT_grad, 1, panjang, TT, blk.QKV_val, d_head, 1, sTd,                             // dK += dS^T Q
+                    blk.QKV_grad + n_head * q, sTd, panjang, d_head, panjang, Z, true);
+        gk_cabang_utama();
+        gpu_mm_df64(blk.ATT_grad, panjang, 1, TT, blk.QKV_val + n_head * q, d_head, 1, sTd,                // dQ += dS K
+                    blk.QKV_grad, sTd, panjang, d_head, panjang, Z, true);
+        gk_cabang_gabung();
+    }
+#endif
+    for (int h = 0; !atn_gabung && h < n_head; ++h) {
         gpu_copy_from_cols(blk.concat.grad, blk.head_out[h].grad, R, d_head, d_model, h * d_head);
 #ifdef GK_BLOK_DOUBLE
         for (int s = 0; s < n_seq; ++s) {
@@ -346,9 +443,13 @@ inline void backward_block(GpuBlock& blk, const gk_r* X_in, const gk_r* dXout_in
                         blk.V[h].grad, sTd, panjang, d_head, panjang, n_seq, true);
         }
 #endif
+#ifdef GK_ATN_V2
+        gpu_atn_mundur_v2(blk.attn_w[h].grad, blk.attn_w[h].val, blk.mm_qk[h].grad, scale, R, panjang);
+#else
         gpu_softmax_backward(blk.attn_w[h].grad, blk.attn_w[h].val, blk.scores_masked[h].grad, R, panjang);
         gpu_add_mask_batched_backward(blk.scores_masked[h].grad, blk.scores[h].grad, n_seq * TT);
         gpu_scale_backward(blk.scores[h].grad, scale, blk.mm_qk[h].grad, n_seq * TT);
+#endif
 #ifdef GK_BLOK_DOUBLE
         for (int s = 0; s < n_seq; ++s) {
             const int ob = s * panjang * d_head, ot = s * TT;
@@ -378,11 +479,14 @@ inline void backward_block(GpuBlock& blk, const gk_r* X_in, const gk_r* dXout_in
         // jarak antar-z buffer Q/K/V = KAPASITAS (blk.batch), BUKAN n_seq aktif (bug 22 Des: validasi n_seq < batch salah tulis)
         const long long w = (long long)d_model * d_head, q = (long long)blk.batch * panjang * d_head;
         // dW_z += X_norm1^T dQ_z  (batch z)
+        gk_cabang_mulai();   // GK_CABANG: dWqkv di aliran 2, bersamaan dgn dX_norm1
         gpu_mm_df64(blk.X_norm1.val, 1, d_model, 0, blk.QKV_grad, d_head, 1, q,
                     blk.Wqkv_grad, w, d_model, d_head, R, 3 * n_head, true);
+        gk_cabang_utama();
         // dX_norm1 += sum_z dQ_z W_z^T  -> SATU matmul, K = 3H x d_head bersegmen per z
         gpu_mm_df64(blk.QKV_grad, d_head, 1, 0, blk.Wqkv_val, 1, d_head, 0,
                     blk.X_norm1.grad, 0, R, d_model, 3 * n_head * d_head, 1, true, d_head, q, w);
+        gk_cabang_gabung();
     }
 #endif
 
@@ -553,37 +657,42 @@ inline GpuModel buat_gpu_model(const ModelConfig& cfg, int batch = 1) {
     m.ln_akhir_g = alloc_param(cfg.d_model); m.ln_akhir_b = alloc_param(cfg.d_model);
         m.b_out = alloc_param(cfg.vocab_size);
 
-    CUDA_CHECK(cudaMalloc(&m.mask, sizeof(float) * cfg.seq_len * cfg.seq_len));
+    CUDA_CHECK(gk_tetap(&m.mask, sizeof(float) * cfg.seq_len * cfg.seq_len));
     gpu_buat_causal_mask(m.mask, cfg.seq_len);
 
 #if !(defined(GK_SIMPAN_F32) && defined(GK_MM_F32))   // kepala lewat matmul biasa (K2) tak butuh ruang kerja ini
-    CUDA_CHECK(cudaMalloc(&m.dx_parsial, sizeof(gk_r) * SPLIT_J * R * cfg.d_model));
+    CUDA_CHECK(gk_tetap(&m.dx_parsial, sizeof(gk_r) * SPLIT_J * R * cfg.d_model));
 #endif
-    CUDA_CHECK(cudaMalloc(&m.d_sumsq, sizeof(double)));
-    CUDA_CHECK(cudaMalloc(&m.d_skala_d, sizeof(double)));
-    CUDA_CHECK(cudaMalloc(&m.d_skala_f, sizeof(float)));
+    CUDA_CHECK(gk_tetap(&m.d_sumsq, sizeof(double)));
+    CUDA_CHECK(gk_tetap(&m.d_skala_d, sizeof(double)));
+    CUDA_CHECK(gk_tetap(&m.d_skala_f, sizeof(float)));
 
     m.X0 = alloc_dbuf(R * cfg.d_model);
     m.X_norm_akhir = alloc_dbuf(R * cfg.d_model);
-    CUDA_CHECK(cudaMalloc(&m.invstd_akhir, sizeof(float) * R));
-    CUDA_CHECK(cudaMalloc(&m.xhat_akhir, sizeof(float) * R * cfg.d_model));
+    CUDA_CHECK(gk_tetap(&m.invstd_akhir, sizeof(float) * R));
+    CUDA_CHECK(gk_tetap(&m.xhat_akhir, sizeof(float) * R * cfg.d_model));
 #ifndef GK_SIMPAN_F32
     // logits_pre & probs tak dipakai sejak kepala terlebur (29 Sep); dialokasi di mode lama hanya demi test_batch_setara.cu.
     m.logits_pre = alloc_buf(R * cfg.vocab_size);
-    CUDA_CHECK(cudaMalloc(&m.probs, sizeof(float) * R * cfg.vocab_size));
+    CUDA_CHECK(gk_tetap(&m.probs, sizeof(float) * R * cfg.vocab_size));
 #endif
+#if defined(GK_LOGIT_TEMPAT) && defined(GK_SIMPAN_F32)
+    // CE menimpa logit dgn dlogits di tempat (gpu_kepala_lebur.cuh): logits.val TAK dibaca lagi sesudah CE di jalur produksi.
+    { m.logits.size = R * cfg.vocab_size; CUDA_CHECK(gk_tetap(&m.logits.val, sizeof(float) * R * cfg.vocab_size)); m.logits.grad = m.logits.val; }
+#else
     m.logits = alloc_buf(R * cfg.vocab_size);
-    CUDA_CHECK(cudaMalloc(&m.loss_scalar, sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&m.dX_last, sizeof(gk_r) * R * cfg.d_model));
-    CUDA_CHECK(cudaMalloc(&m.d_token, sizeof(int) * R));
-    CUDA_CHECK(cudaMalloc(&m.d_target, sizeof(int) * R));
-    CUDA_CHECK(cudaMalloc(&m.d_bobot, sizeof(float) * R));
-    CUDA_CHECK(cudaMalloc(&m.d_loss_baris, sizeof(float) * R));
-    CUDA_CHECK(cudaMalloc(&m.d_skala_baris, sizeof(float) * R));
+#endif
+    CUDA_CHECK(gk_tetap(&m.loss_scalar, sizeof(float)));
+    CUDA_CHECK(gk_tetap(&m.dX_last, sizeof(gk_r) * R * cfg.d_model));
+    CUDA_CHECK(gk_tetap(&m.d_token, sizeof(int) * R));
+    CUDA_CHECK(gk_tetap(&m.d_target, sizeof(int) * R));
+    CUDA_CHECK(gk_tetap(&m.d_bobot, sizeof(float) * R));
+    CUDA_CHECK(gk_tetap(&m.d_loss_baris, sizeof(float) * R));
+    CUDA_CHECK(gk_tetap(&m.d_skala_baris, sizeof(float) * R));
 #ifdef GK_SIMPAN_F32
-    CUDA_CHECK(cudaMalloc(&m.d_klip, sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&m.d_norma_log, sizeof(double) * GK_NORMA_LOG_KAP));
-    CUDA_CHECK(cudaMalloc(&m.d_loss_total, sizeof(double)));
+    CUDA_CHECK(gk_tetap(&m.d_klip, sizeof(float)));
+    CUDA_CHECK(gk_tetap(&m.d_norma_log, sizeof(double) * GK_NORMA_LOG_KAP));
+    CUDA_CHECK(gk_tetap(&m.d_loss_total, sizeof(double)));
     CUDA_CHECK(cudaMallocHost(&m.h_token_pin, sizeof(int) * 2 * R * 4));
     for (auto& e : m.ev_token) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
 #endif
@@ -619,7 +728,7 @@ inline void gk_sumsq_semua(GpuModel& m) {
     gk_sumsq_lebur<<<m.n_potong_adam, 256>>>(m.d_seg_adam, m.d_potong_adam, m.d_sumsq);
 }
 // Versi TANPA sinkronisasi: faktor clip dihitung & disimpan di device, norma dicatat di log device. Ambil dgn gpu_ambil_norma.
-inline void gpu_clip_grad_norm_tunda(GpuModel& m, double max_norm) {
+inline void gpu_clip_grad_norm_tunda(GpuModel& m, double max_norm) { GK_JAM("lain: clip_grad_norm_tunda");
     gk_sumsq_semua(m);
     if (m.n_norma_log == GK_NORMA_LOG_KAP) {   // tumpah ke host (sekali per 262rb langkah)
         std::vector<double> t(GK_NORMA_LOG_KAP);
@@ -846,7 +955,7 @@ inline void gk_adam_siapkan(GpuModel& m, double wd) {
     m.n_potong_adam = (int)pot.size(); m.n_blok_adam = (int)m.blocks.size(); m.wd_adam = wd;
 }
 #endif
-inline void gpu_adam_step_model(GpuModel& m, double lr, int langkah_t, double wd = 0.0) {
+inline void gpu_adam_step_model(GpuModel& m, double lr, int langkah_t, double wd = 0.0) { GK_JAM("lain: adam_step_model");
 #if defined(GK_SIMPAN_F32) && !defined(GK_ADAM_PER_PARAM)   // GK_ADAM_PER_PARAM: jalur lama, hanya utk uji_adam.cu
     // wd tertanam di tabel -> bangun ulang juga bila wd berubah (praktiknya tetap sepanjang run).
     if (m.n_blok_adam != (int)m.blocks.size() || wd != m.wd_adam) gk_adam_siapkan(m, wd);

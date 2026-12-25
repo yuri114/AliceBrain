@@ -1,5 +1,5 @@
 # Bangun exe GPU produksi AliceBrain dari kode di repo, dengan CAP VERSI (hash commit git) tertanam.
-# 24 Des 2026: + -DGK_SIMPAN_F32 -DGK_MM_V2 (paket 1 optimasi, lolos validasi; cap versi berakhiran -p1). 23 Des 2026: + -DGK_MM_F32 -DGK_KEPALA_F32 (engine FP32). Dasar lama (13 Okt): -O2 -std=c++17 -Xcompiler /wd4819 -diag-suppress 221,177.
+# 25 Des 2026: + paket 2 (-DGK_LN_V2 -DGK_ATN_V2 -DGK_ARENA -DGK_FFN_V2 -DGK_LOGIT_TEMPAT -DGK_MM_V3 -DGK_CABANG; identik bit dgn p1; cap -p2). 24 Des 2026: + -DGK_SIMPAN_F32 -DGK_MM_V2 (paket 1 optimasi, lolos validasi; cap versi berakhiran -p1). 23 Des 2026: + -DGK_MM_F32 -DGK_KEPALA_F32 (engine FP32). Dasar lama (13 Okt): -O2 -std=c++17 -Xcompiler /wd4819 -diag-suppress 221,177.
 # Cap versi = "<hash>" bila pohon kerja bersih, "<hash>-dirty" bila ada perubahan belum di-commit.
 # Pakai: powershell -ExecutionPolicy Bypass -File build_gpu.ps1 [folder_keluar=.]
 param([string]$Keluar = ".")
@@ -20,7 +20,7 @@ $target = @(
 $gagal = 0
 foreach ($t in $target) {
     $out = Join-Path $Keluar $t[1]
-    cmd /c "call `"$vcvars`" x64 >nul 2>nul && nvcc -O2 -std=c++17 -Xcompiler /wd4819 -diag-suppress 221,177 -DGK_MM_F32 -DGK_KEPALA_F32 -DGK_SIMPAN_F32 -DGK_MM_V2 -DALICE_VERSI=\`"$hash-p1\`" $($t[0]) -o `"$out`" 2>&1" | Select-String "error" | ForEach-Object { $_; $script:gagal = 1 }
+    cmd /c "call `"$vcvars`" x64 >nul 2>nul && nvcc -O2 -std=c++17 -Xcompiler /wd4819 -diag-suppress 221,177 -DGK_MM_F32 -DGK_KEPALA_F32 -DGK_SIMPAN_F32 -DGK_MM_V2 -DGK_LN_V2 -DGK_ATN_V2 -DGK_ARENA -DGK_FFN_V2 -DGK_LOGIT_TEMPAT -DGK_MM_V3 -DGK_CABANG -DALICE_VERSI=\`"$hash-p2\`" $($t[0]) -o `"$out`" 2>&1" | Select-String "error" | ForEach-Object { $_; $script:gagal = 1 }
     if (-not (Test-Path $out)) { Write-Output "GAGAL: $out"; $gagal = 1 } else { Write-Output "ok  $out  (versi $hash)" }
 }
 exit $gagal

@@ -104,7 +104,10 @@ __global__ void gk_mm_df64(const float* __restrict__ a, int sa_i, int sa_q, long
         }
     }
 }
-__global__ void gk_mm_reduksi_parsial(const double* __restrict__ parsial, float* __restrict__ c,
+// P = double (df64, bawaan) atau float (GK_PARSIAL_F32: parsial kernel f32 = nilai acc float itu sendiri -> menyimpannya float
+// tanpa kehilangan apa pun; reduksi tetap menjumlah dalam DOUBLE dgn urutan sama -> hasil identik bit).
+template <typename P>
+__global__ void gk_mm_reduksi_parsial(const P* __restrict__ parsial, float* __restrict__ c,
                                       long long strideC, int m, int n, int S, int batch, bool akumulasi) {
     long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     long long mn = (long long)m * n;
@@ -115,16 +118,41 @@ __global__ void gk_mm_reduksi_parsial(const double* __restrict__ parsial, float*
     float* C = c + z * strideC + e;
     if (akumulasi) *C += static_cast<float>(acc); else *C = static_cast<float>(acc);
 }
-// Ruang kerja parsial split-K, tumbuh sesuai kebutuhan (tak pernah dibebaskan).
+// CABANG (25 Des 2026, -DGK_CABANG): dua matmul yg saling bebas (mis. dX & dW di backward) dijalankan BERSAMAAN -- yg kedua
+// di aliran (stream) non-blocking kedua, dgn event pisah/gabung. Isi hitungan tak berubah sama sekali (kernel, S, urutan
+// akumulasi sama); hanya penjadwalan. Tujuan: matmul blok L4 d356 cuma 48-72 blok utk ~60 slot SM -> gelombang kedua hampir
+// kosong; dua matmul sekaligus mengisi celah itu. Tiap aliran punya ruang parsial split-K sendiri.
+#ifdef GK_CABANG
+inline cudaStream_t& gk_aliran() { static cudaStream_t s = 0; return s; }
+struct GkCabang { cudaStream_t s = nullptr; cudaEvent_t pisah = nullptr, gabung = nullptr; };
+inline GkCabang& gk_cabang() {
+    static GkCabang c = [] { GkCabang x; CUDA_CHECK(cudaStreamCreateWithFlags(&x.s, cudaStreamNonBlocking));
+                             CUDA_CHECK(cudaEventCreateWithFlags(&x.pisah, cudaEventDisableTiming));
+                             CUDA_CHECK(cudaEventCreateWithFlags(&x.gabung, cudaEventDisableTiming)); return x; }();
+    return c;
+}
+// Pakai: gk_cabang_mulai(); <matmul A di aliran 2>; gk_cabang_utama(); <matmul B di aliran utama>; gk_cabang_gabung();
+inline void gk_cabang_mulai() { auto& c = gk_cabang(); CUDA_CHECK(cudaEventRecord(c.pisah, 0)); CUDA_CHECK(cudaStreamWaitEvent(c.s, c.pisah, 0)); gk_aliran() = c.s; }
+inline void gk_cabang_utama() { gk_aliran() = 0; }
+inline void gk_cabang_gabung() { auto& c = gk_cabang(); gk_aliran() = 0; CUDA_CHECK(cudaEventRecord(c.gabung, c.s)); CUDA_CHECK(cudaStreamWaitEvent(0, c.gabung, 0)); }
+#define GK_ALIRAN gk_aliran()
+#else
+inline void gk_cabang_mulai() {}
+inline void gk_cabang_utama() {}
+inline void gk_cabang_gabung() {}
+#define GK_ALIRAN 0
+#endif
+// Ruang kerja parsial split-K, tumbuh sesuai kebutuhan (tak pernah dibebaskan). Satu per aliran (GK_CABANG).
 inline double* gk_ruang_parsial(size_t n_double) {
-    static double* buf = nullptr;
-    static size_t kapasitas = 0;
-    if (n_double > kapasitas) {
-        if (buf) CUDA_CHECK(cudaFree(buf));
-        CUDA_CHECK(cudaMalloc(&buf, sizeof(double) * n_double));
-        kapasitas = n_double;
+    static double* buf[2] = {nullptr, nullptr};
+    static size_t kapasitas[2] = {0, 0};
+    const int i = (GK_ALIRAN != 0) ? 1 : 0;
+    if (n_double > kapasitas[i]) {
+        if (buf[i]) { CUDA_CHECK(cudaDeviceSynchronize()); CUDA_CHECK(cudaFree(buf[i])); }
+        CUDA_CHECK(cudaMalloc(&buf[i], sizeof(double) * n_double));
+        kapasitas[i] = n_double;
     }
-    return buf;
+    return buf[i];
 }
 #if defined(GK_MM_F32) && defined(GK_MM_V2)
 #include "gpu_mm_f32.cuh"   // kernel FP32 v2 (ubin besar + double buffering), 22 Des 2026
@@ -159,11 +187,11 @@ inline void gpu_mm_df64(const float* a, int sa_i, int sa_q, long long strideA,
     }
     double* parsial = (S > 1) ? gk_ruang_parsial((size_t)S * m * n * batch) : nullptr;
     dim3 grid((n + ub - 1) / ub, (m + ub - 1) / ub, batch * S);
-    if (pakai4) gk_mm_df64<GK_RB><<<grid, block>>>(a, sa_i, sa_q, strideA, b, sb_q, sb_j, strideB, c, parsial, strideC, m, n, K, S, akumulasi, segL, segA, segB);
-    else        gk_mm_df64<1><<<grid, block>>>(a, sa_i, sa_q, strideA, b, sb_q, sb_j, strideB, c, parsial, strideC, m, n, K, S, akumulasi, segL, segA, segB);
+    if (pakai4) gk_mm_df64<GK_RB><<<grid, block, 0, GK_ALIRAN>>>(a, sa_i, sa_q, strideA, b, sb_q, sb_j, strideB, c, parsial, strideC, m, n, K, S, akumulasi, segL, segA, segB);
+    else        gk_mm_df64<1><<<grid, block, 0, GK_ALIRAN>>>(a, sa_i, sa_q, strideA, b, sb_q, sb_j, strideB, c, parsial, strideC, m, n, K, S, akumulasi, segL, segA, segB);
     if (S > 1) {
         long long total = (long long)m * n * batch;
-        gk_mm_reduksi_parsial<<<(unsigned)((total + 255) / 256), 256>>>(parsial, c, strideC, m, n, S, batch, akumulasi);
+        gk_mm_reduksi_parsial<<<(unsigned)((total + 255) / 256), 256, 0, GK_ALIRAN>>>(parsial, c, strideC, m, n, S, batch, akumulasi);
     }
 }
 // Bentuk standar (baris-mayor), dipakai pembungkus gpu_matmul_forward/backward.
@@ -171,8 +199,11 @@ inline void gpu_mm_df64_forward(const float* a, const float* b, float* c, int m,
     gpu_mm_df64(a, k, 1, 0, b, n, 1, 0, c, 0, m, n, k, 1, false);
 }
 inline void gpu_mm_df64_backward(const float* a, const float* b, const float* dc, float* da, float* db, int m, int k, int n) {
+    // db[k x n] += a^T[k x m] * dc      (A(p, q=i) = a[i*k + p])     -- aliran 2 bila GK_CABANG
+    gk_cabang_mulai();
+    gpu_mm_df64(a, 1, k, 0, dc, n, 1, 0, db, 0, k, n, m, 1, true);
+    gk_cabang_utama();
     // da[m x k] += dc[m x n] * b^T      (B(q=j, p) = b[p*n + j])
     gpu_mm_df64(dc, n, 1, 0, b, 1, n, 0, da, 0, m, k, n, 1, true);
-    // db[k x n] += a^T[k x m] * dc      (A(p, q=i) = a[i*k + p])
-    gpu_mm_df64(a, 1, k, 0, dc, n, 1, 0, db, 0, k, n, m, 1, true);
+    gk_cabang_gabung();
 }

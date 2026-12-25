@@ -22,8 +22,15 @@
 // sebelum __syncthreads mana pun, seragam untuk semua thread di blok itu.
 // `loss_baris` (2 Nov 2026, SFT kontrastif): opsional, -log p(target) per baris (0 utk baris berbobot 0).
 // Tak mengubah loss_total maupun dlogits -- nullptr = perilaku lama persis.
-__global__ void gk_ce_lebur(const float* __restrict__ logits, const int* __restrict__ target,
-                            float* __restrict__ dlogits, float* loss_total, int m, int n,
+// GK_LOGIT_TEMPAT (25 Des 2026): dlogits boleh = logits (buffer sama, hemat R x V float). Tanpa __restrict__ di keduanya, dan
+// logit target dibaca SEBELUM penulisan dlogits (dipisah >=1 __syncthreads) -- nilai & urutan hitung tak berubah.
+#ifdef GK_LOGIT_TEMPAT
+#define GK_CE_RS
+#else
+#define GK_CE_RS __restrict__
+#endif
+__global__ void gk_ce_lebur(const float* GK_CE_RS logits, const int* __restrict__ target,
+                            float* GK_CE_RS dlogits, float* loss_total, int m, int n,
                             const float* __restrict__ bobot = nullptr, float* __restrict__ loss_baris = nullptr) {
     int i = blockIdx.x;
     if (i >= m) return;
@@ -47,6 +54,9 @@ __global__ void gk_ce_lebur(const float* __restrict__ logits, const int* __restr
         __syncthreads();
     }
     float maxv = s_max[0];
+#ifdef GK_LOGIT_TEMPAT
+    const float x_target = (t == 0) ? baris[target[i]] : 0.f;   // dibaca sebelum ditimpa dlogits (ada __syncthreads di antaranya)
+#endif
     __syncthreads();
 
     double lokal_sum = 0.0;
@@ -65,13 +75,17 @@ __global__ void gk_ce_lebur(const float* __restrict__ logits, const int* __restr
         gbaris[j] = p - ((j == tg) ? 1.0f : 0.0f);
     }
     if (t == 0) {
+#ifdef GK_LOGIT_TEMPAT
+        float p_target = fmaxf(expf(x_target - maxv) / jumlah, 1e-12f);
+#else
         float p_target = fmaxf(expf(baris[tg] - maxv) / jumlah, 1e-12f);
+#endif
         atomicAdd(loss_total, -logf(p_target));
         if (loss_baris) loss_baris[i] = -logf(p_target);
     }
 }
 inline void gpu_ce_lebur(const float* logits, const int* target, float* dlogits, float* loss_total, int m, int n,
-                         const float* bobot = nullptr, float* loss_baris = nullptr) {
+                         const float* bobot = nullptr, float* loss_baris = nullptr) { GK_JAM("lain: ce_lebur");
     CUDA_CHECK(cudaMemset(loss_total, 0, sizeof(float)));
     gk_ce_lebur<<<m, CE_THREADS>>>(logits, target, dlogits, loss_total, m, n, bobot, loss_baris);
 }
@@ -94,7 +108,7 @@ __global__ void gk_jumlah_kolom_tambah(const float* __restrict__ dc, float* __re
     for (int i = 0; i < m; ++i) acc += dc[(size_t)i * n + j];
     db[j] += static_cast<float>(acc);
 }
-inline void gpu_jumlah_kolom_tambah(const float* dc, float* db, int m, int n) {
+inline void gpu_jumlah_kolom_tambah(const float* dc, float* db, int m, int n) { GK_JAM("lain: jumlah_kolom_tambah");
     gk_jumlah_kolom_tambah<<<gk_grid1d(n, 128), 128>>>(dc, db, m, n);
 }
 
@@ -107,14 +121,29 @@ __global__ void gk_tambah_bias_baris(float* c, const float* bias, int m, int n) 
 #if defined(GK_SIMPAN_F32) && defined(GK_MM_F32)
 #define GK_KEPALA_MM 1
 inline void gpu_kepala_bwd_mm(const float* x, const float* emb, const float* dc, float* dx, float* demb, int m, int k, int n) {
-    gpu_mm_df64(dc, n, 1, 0, emb, k, 1, 0, dx, 0, m, k, n, 1, true);    // dx[m x k]   += dc[m x n] emb[n x k]
+#if defined(GK_MM_BF16) && defined(GK_MM_BF16_BLOK)
+    GkBf16Tahan tahan_bf16;
+#endif
+#ifdef GK_CABANG_KEPALA   // demb di aliran 2 bersamaan dgn dx: cuma -0,2 ms tapi +36 MiB (dua ruang split-K besar) -> bawaan MATI
+    gk_cabang_mulai();
+#endif
     gpu_mm_df64(dc, 1, n, 0, x, k, 1, 0, demb, 0, n, k, m, 1, true);    // demb[n x k] += dc^T[n x m] x[m x k]
+#ifdef GK_CABANG_KEPALA
+    gk_cabang_utama();
+#endif
+    gpu_mm_df64(dc, n, 1, 0, emb, k, 1, 0, dx, 0, m, k, n, 1, true);    // dx[m x k]   += dc[m x n] emb[n x k]
+#ifdef GK_CABANG_KEPALA
+    gk_cabang_gabung();
+#endif
 }
 #endif
 // Proyeksi tied + bias dalam satu kernel (jalur df64). Dengan -DGK_TIED_DOUBLE: kernel lama + add.
 inline void gpu_matmul_tied_forward_bias(const gk_r* x, const gk_r* emb, const float* bias,
                                          float* c, int m, int k, int n) {
     GK_JAM("kepala fwd");
+#if defined(GK_MM_BF16) && defined(GK_MM_BF16_BLOK)
+    GkBf16Tahan tahan_bf16;
+#endif
 #if defined(GK_NAIF) || defined(GK_TIED_DOUBLE)
     gpu_matmul_tied_forward(x, emb, c, m, k, n);
     gk_tambah_bias_baris<<<gk_grid1d(m * n, 256), 256>>>(c, bias, m, n);

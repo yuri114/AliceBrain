@@ -12,6 +12,8 @@
 !/engine/tensor.hpp
 !/engine/model.hpp
 !/engine/semantik_ops.hpp
+# 25 Des 2026: inferensi CPU bobot 8/4-bit (dipakai generate_ringan.cpp)
+!/engine/kuant_inferensi.hpp
 
 # --- engine GPU (CUDA): kernel, trainer pretraining/SFT/DPO, skor ---
 !/engine_gpu/
