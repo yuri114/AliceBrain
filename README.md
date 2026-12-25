@@ -117,8 +117,8 @@ bobot 8/4-bit di memori sudah ada (`generate_ringan` mode `q`): bobot 9,1 MB (IN
 Paket 2 (25 Des 2026) memangkas lagi waktu dan memori tanpa mengubah numerik: hasilnya identik bit dengan paket 1 (272 dari
 320 tensor gradien identik, sama persis dengan dua run paket 1 yang dibandingkan satu sama lain; sisanya memakai penjumlahan atomik
 sejak dulu). Uji pendek dengan program sungguhan memberi angka loss, skor, dan akurasi DPO yang sama. **Langkah training 34,5 →
-24,4 ms dan VRAM 624 → 440 MiB.** Calon tambahan yang juga identik bit (menunggu keputusan produksi): parsial split-K disimpan float
-(`-DGK_PARSIAL_F32`), −1,1 ms dan −26 MiB lagi. Paket 3 (ditambah LayerNorm float, mengubah numerik, ~21,8 ms per langkah) sudah
+24,4 ms dan VRAM 624 → 440 MiB.** Sejak 25 Des malam produksi juga menyimpan parsial split-K sebagai float
+(`-DGK_PARSIAL_F32`, tetap identik bit): −1,1 ms dan −26 MiB lagi, jadi sekitar 22,9 ms dan 414 MiB. Paket 3 (ditambah LayerNorm float, mengubah numerik, ~21,8 ms per langkah) sudah
 dipra-registrasi dan menunggu run validasi penuh. Sisa terbesar: matmul ~75% waktu (matmul besar sudah 5,5 dari 6,4 TFLOPS cuBLAS), sehingga
 percepatan besar berikutnya praktis hanya lewat tensor core, yang mengubah numerik dan butuh run validasi tersendiri.
 Pengukuran sesudahnya: TF32 hampir tak membantu di bentuk matriks ini (1,0–1,3×). BF16 memangkas langkah 24 → 18 ms (−26%,
@@ -155,7 +155,7 @@ Versi Linux juga membangun alat CPU untuk pipa uji (`buat_sft`, `generate_kontek
 tetap `*.exe` di kedua sistem supaya skrip Python tidak perlu diubah.
 
 Build produksi memakai paket optimasi 2 (`PRESISI=p2`, bawaan; cap versi berakhiran `-p2`): sakelar paket 1
-`-DGK_MM_F32 -DGK_KEPALA_F32 -DGK_SIMPAN_F32 -DGK_MM_V2` ditambah tujuh sakelar paket 2 yang tidak mengubah numerik. Paket 1
+`-DGK_MM_F32 -DGK_KEPALA_F32 -DGK_SIMPAN_F32 -DGK_MM_V2` ditambah delapan sakelar paket 2 yang tidak mengubah numerik (termasuk `-DGK_PARSIAL_F32`). Paket 1
 masih bisa dibangun dengan `PRESISI=p1`, dan cap versinya berakhiran `-p1`. Engine sebelumnya masih bisa dibangun dengan `PRESISI=f32` atau
 `PRESISI=df64 bash build_gpu.sh`. Model terkuantisasi ditulis dengan `python kuantisasi_simpan.py tulis <ckpt> <keluar.alq>
 i8sc|campuran` dan dijalankan di CPU dengan bobot tetap terkuantisasi lewat `generate_ringan.exe <prompt> <token> <berkas.alq>

@@ -14,6 +14,7 @@
 # PAKET 2 = PRODUKSI sejak 25 Des 2026 (identik bit dgn p1, HASIL_EKSPERIMEN.md "PAKET 2"): PRESISI=p2 = p1 + LayerNorm v2, atensi terlebur & digabung lintas head,
 #   arena VRAM, FFN & logit di tempat, matmul v3 (muat float4), dX/dW bersamaan di dua aliran. Identik bit dgn p1
 #   (uji_presisi 272/320 = setara p1-lawan-p1). Cap versi "-p2".
+#   25 Des malam: + parsial split-K float (GK_PARSIAL_F32), juga identik bit; keputusan user. Cap tetap "-p2".
 set -u
 cd "$(dirname "$0")"
 KELUAR="${1:-.}"
@@ -24,7 +25,7 @@ fi
 PRESISI="${PRESISI:-p2}"
 if [ "$PRESISI" = "f32" ]; then SAKELAR="-DGK_MM_F32 -DGK_KEPALA_F32"; HASH="$HASH-f32"
 elif [ "$PRESISI" = "p1" ]; then SAKELAR="-DGK_MM_F32 -DGK_KEPALA_F32 -DGK_SIMPAN_F32 -DGK_MM_V2"; HASH="$HASH-p1"
-elif [ "$PRESISI" = "p2" ]; then SAKELAR="-DGK_MM_F32 -DGK_KEPALA_F32 -DGK_SIMPAN_F32 -DGK_MM_V2 -DGK_LN_V2 -DGK_ATN_V2 -DGK_ARENA -DGK_FFN_V2 -DGK_LOGIT_TEMPAT -DGK_MM_V3 -DGK_CABANG"; HASH="$HASH-p2"
+elif [ "$PRESISI" = "p2" ]; then SAKELAR="-DGK_MM_F32 -DGK_KEPALA_F32 -DGK_SIMPAN_F32 -DGK_MM_V2 -DGK_LN_V2 -DGK_ATN_V2 -DGK_ARENA -DGK_FFN_V2 -DGK_LOGIT_TEMPAT -DGK_MM_V3 -DGK_CABANG -DGK_PARSIAL_F32"; HASH="$HASH-p2"   # 25 Des malam: + PARSIAL_F32 (identik bit, -1,1 ms -26 MiB; keputusan user)
 elif [ "$PRESISI" = "p3" ]; then SAKELAR="-DGK_MM_F32 -DGK_KEPALA_F32 -DGK_SIMPAN_F32 -DGK_MM_V2 -DGK_LN_V2 -DGK_ATN_V2 -DGK_ARENA -DGK_FFN_V2 -DGK_LOGIT_TEMPAT -DGK_MM_V3 -DGK_CABANG -DGK_PARSIAL_F32 -DGK_LN_F32"; HASH="$HASH-p3"   # CALON 25 Des: UBAH NUMERIK (LN float), wajib validasi jalankan_validasi_paket3.sh
 elif [ "$PRESISI" = "df64" ]; then SAKELAR=""
 else echo "PRESISI harus f32, p1, p2, p3 atau df64"; exit 1; fi
