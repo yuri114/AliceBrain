@@ -1,5 +1,9 @@
 # AliceBrain
 
+**📖 Ringkasan** &nbsp;|&nbsp; [📘 Panduan](PANDUAN.md)
+
+---
+
 Model bahasa transformer berbahasa Indonesia yang dibangun **dari nol** di C++/CUDA, tanpa framework ML:
 autograd sendiri, kernel GPU sendiri, tokenizer BPE sendiri, sampai pretraining, SFT, dan DPO.
 

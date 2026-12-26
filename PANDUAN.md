@@ -1,5 +1,9 @@
 # Panduan penggunaan AliceBrain
 
+[📖 Ringkasan](README.md) &nbsp;|&nbsp; **📘 Panduan**
+
+---
+
 Panduan ini menjelaskan cara membangun, melatih, dan menjalankan AliceBrain dari nol, termasuk cara menyetel kecepatannya
 di GPU lain. Latar belakang proyek dan hasil eksperimen ada di [README.md](README.md).
 
