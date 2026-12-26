@@ -87,9 +87,16 @@ state optimizer masih double. Checkpoint 72 MB.
 | 1 | ~~Validasi engine FP32~~ **selesai, setara** | engine cepat jadi produksi |
 | 2 | ~~Kernel matmul baru, kepala keluaran membaca float, Adam satu kernel, sinkronisasi CPU–GPU dikurangi, bobot induk dan state optimizer float, aliran residual float~~ **selesai, setara** | ~1,5–2× lebih cepat; memori training 32 → 16–20 byte per parameter |
 | 3 | Kuantisasi per matriks berdasarkan sensitivitas; embedding token sering presisi tinggi, token langka 4-bit (tanpa training) | **selesai di CPU:** berkas 72 MB → 9 MB (INT8, tanpa kerugian) atau 5,8 MB (campuran, loss +0,005); inferensi CPU memegang bobot 8/4-bit di memori (RAM 41 → 17–22 MB, identik bit); versi GPU belum |
-| 4 | Tensor core TF32, presisi dipilih per bagian (run tersendiri) | matmul ~1,5–2× lagi |
-| 5 | Batch lebih besar (run tersendiri + uji bicara) | langkah lebih sedikit |
-| 6 | Nanti, saat model besar: BF16, Adam 8-bit, gradient checkpointing | memori 2–4× lagi |
+| 4 | Paket 4: ukuran ubin dan split-K matmul dipilih per bentuk dari tabel hasil sapuan (`sapu_mm.cu`) | **berikutnya** (perlu charger 220 W); pilihan yang identik bit tidak butuh run validasi |
+| 5 | Lintasan uji algoritma: run proksi 1 epoch (~40 menit), derau 3 seed, LR baseline dicek, waktu GPU setara | ambang menang ditetapkan sebelum kandidat pertama |
+| 6 | Kandidat algoritma, murah dulu: dimensi ramah kernel (d_head 89 → 88), RMSNorm, SwiGLU, RoPE, optimizer baru (Muon dkk.) | loss lebih rendah pada waktu GPU yang sama; pemenang dikonfirmasi run penuh dan diulang di model lebih kecil |
+| 7 | Tensor core BF16 sesudah arsitektur final, lalu tabel matmul disapu ulang | prototipe −26% per langkah; butuh run validasi |
+| 8 | Nanti, saat model besar: Adam 8-bit, gradient checkpointing; kuantisasi versi GPU | memori 2–4× lagi |
+
+TF32 dicoret (hanya 1,0–1,3× di bentuk matriks ini). Batch lebih besar tidak layak demi kecepatan (+8–12%), tapi
+boleh diuji sebagai pengaturan belajar di lintasan uji. Sejak 26 Des peta jalan punya dua jalur: **sistem** (matematika sama,
+dihitung lebih cepat) dan **algoritma** (loss lebih rendah untuk komputasi yang sama). Tujuannya algoritma paling efisien
+untuk model ini sendiri, dengan algoritma dan kernel dirancang bersama.
 
 Kemajuan langkah 2: kernel matmul baru sudah lolos uji ketepatan (galat ≤ 1,6e-6) dan memangkas waktu per langkah
 53 → 44 ms (1,21×). Profil sesudahnya: kepala keluaran 31% waktu, matmul blok ~57%, atensi ~10%, Adam ~12%.
