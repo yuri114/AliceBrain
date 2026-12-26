@@ -1,0 +1,57 @@
+#!/bin/bash
+# LINTASAN UJI ALGORITMA (26 Des 2026). Rancangan: RENCANA_PERBAIKAN.md "Rancangan lintasan uji algoritma"; aturan putusan:
+# HASIL_EKSPERIMEN.md "PRA-REGISTRASI LINTASAN UJI ALGORITMA". Ringkasan hasil: python ringkas_lintasan_uji.py
+#
+# Run proksi = resep produksi L4 dipadatkan ke 1 EPOCH (cosine penuh dalam 1 epoch), ~40 mnt di charger 220 W.
+# Tahap:
+#   a0_d356      baseline d356 LR 0,0012 seed 1337/1338/1339 (derau -> AMBANG), lalu cek LR 0,0008 & 0,0018 (seed 1337)
+#   a0_d232_lr   d232 (L4 d232 ff928) cek LR 0,0012 & 0,0024 (seed 1337)
+#   a0_d232 <lr> d232 seed 1338/1339 pada LR terpilih (mis. 0.0024); seed 1337-nya diambil dari a0_d232_lr
+#
+# PAKAI (sesudah commit, supaya cap versi bersih):  bash build_gpu.sh build_uji/lu && bash jalankan_lintasan_uji.sh a0_d356
+# JEDA: Ctrl+C atau pkill -f "checkpoints/lu_" (aman kapan pun)     LANJUT: jalankan perintah tahap yang sama lagi
+# Run yang sudah selesai dilewati; run yang terhenti dilanjutkan dari state terakhirnya (termasuk tengah epoch).
+set -u
+cd "$(dirname "$0")" || exit 1
+TAHAP="${1:-}"
+exec 9> .kunci_lintasan_uji
+flock -n 9 || { echo "sudah berjalan di proses lain -> batal"; exit 1; }
+pgrep -f "train_gpu|latih_sft|latih_dpo" >/dev/null && { echo "GPU dipakai training lain -> batal"; exit 1; }
+X=build_uji/lu
+[ -x $X/train_gpu_cepat.exe ] || { echo "$X/train_gpu_cepat.exe belum ada -> bash build_gpu.sh $X"; exit 1; }
+jaga() { systemd-inhibit --what=sleep:idle --who=AliceBrain --why="lintasan uji algoritma" "$@"; }
+
+# run <nama> <seed> <d> <ff> <lr> [flag tambahan...]
+run() {
+    local nama=$1 seed=$2 d=$3 ff=$4 lr=$5; shift 5
+    local log=log_lu_${nama}.txt
+    if grep -qsF "=== Selesai ===" "$log"; then echo "lewat (sudah selesai): $nama"; return 0; fi
+    echo "== $(date '+%d %b %H:%M') mulai/lanjut: $nama (seed $seed, d$d ff$ff, lr $lr $*)"
+    jaga $X/train_gpu_cepat.exe "$seed" "checkpoints/lu_${nama}.bin" adam_cosine 0.01 1 1.0 64 1.0 0 "$d" "$ff" \
+        data/pretrain_dialog_colab5.txt data/pretrain_dialog_val.txt 4 1 0.02 "$lr" data/vocab_cerita.bpe 4 - 16 "$@" \
+        >> "$log" 2>&1 || { echo "run $nama berhenti (kode $?) -- lihat $log; jalankan lagi utk melanjutkan"; exit 1; }
+    grep -qF "=== Selesai ===" "$log" || { echo "run $nama belum selesai -- lihat $log"; exit 1; }
+    echo "   selesai: $(grep -a 'loss validasi' "$log" | tail -1)"
+}
+
+case "$TAHAP" in
+    a0_d356)
+        run d356_lr0012_s1337 1337 356 1424 0.0012
+        run d356_lr0012_s1338 1338 356 1424 0.0012
+        run d356_lr0012_s1339 1339 356 1424 0.0012
+        run d356_lr0008_s1337 1337 356 1424 0.0008
+        run d356_lr0018_s1337 1337 356 1424 0.0018
+        ;;
+    a0_d232_lr)
+        run d232_lr0012_s1337 1337 232 928 0.0012
+        run d232_lr0024_s1337 1337 232 928 0.0024
+        ;;
+    a0_d232)
+        LR="${2:-}"; [ -n "$LR" ] || { echo "pakai: bash jalankan_lintasan_uji.sh a0_d232 <lr, mis. 0.0024>"; exit 1; }
+        TAG="lr$(printf '%s' "$LR" | sed 's/^0\.//')"
+        run d232_${TAG}_s1338 1338 232 928 "$LR"
+        run d232_${TAG}_s1339 1339 232 928 "$LR"
+        ;;
+    *) echo "pakai: bash jalankan_lintasan_uji.sh a0_d356 | a0_d232_lr | a0_d232 <lr>"; exit 1 ;;
+esac
+echo "TAHAP $TAHAP SELESAI -> python ringkas_lintasan_uji.py"

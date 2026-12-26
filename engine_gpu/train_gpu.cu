@@ -510,8 +510,35 @@ int main(int argc, char** argv) {
     }
     }   // tutup cabang split 90/10
 
+    // FLAG fraksi=<f> (26 Des 2026, lintasan uji algoritma A0): pakai sebagian data training yang diambil RATA dari seluruh
+    // korpus -- f bagian pertama dari TIAP blok 1 Mi token -- supaya komposisi sumbernya tetap. Kenapa bukan argumen ke-8:
+    // (1) argumen ke-8 hanya berlaku di jalur split 90/10 (di split eksplisit diam-diam DIABAIKAN, ketahuan 26 Des);
+    // (2) ia memotong AWAL korpus, padahal pretrain_dialog_colab5.txt diawali ~5,8% sumber lain (pasangan terjemahan formal,
+    //     jarak JS 0,16 lawan ~0,002 antar-potongan sisanya) -> potong awal menggeser komposisi (f 0,5 -> porsi 5,8% jadi ~11,6%).
+    // Dipakai utk anggaran "waktu GPU setara": kandidat yang lebih lambat dilatih dgn token lebih sedikit. Validasi tak tersentuh.
+    double fraksi_rata = 1.0;
+    for (int a = 22; a < argc; ++a) {
+        const std::string f = argv[a];
+        if (f.rfind("fraksi=", 0) == 0) fraksi_rata = std::stod(f.substr(7));
+    }
+    if (!(fraksi_rata > 0.0 && fraksi_rata <= 1.0)) { std::cerr << "fraksi=<f> harus di (0, 1], diberi " << fraksi_rata << "\n"; return 1; }
+    if (fraksi_rata < 1.0) {
+        const size_t BLOK = (size_t)1 << 20;
+        std::vector<int> t;
+        t.reserve((size_t)(train_tokens.size() * fraksi_rata) + BLOK);
+        for (size_t b0 = 0; b0 < train_tokens.size(); b0 += BLOK) {
+            const size_t len = std::min(BLOK, train_tokens.size() - b0);
+            const size_t ambil = (size_t)std::llround((double)len * fraksi_rata);
+            t.insert(t.end(), train_tokens.begin() + b0, train_tokens.begin() + b0 + ambil);
+        }
+        train_tokens.swap(t);
+    }
+    if (split_eksplisit && argc >= 9 && std::stod(argv[8]) < 1.0)
+        std::cout << "PERINGATAN: argumen ke-8 (fraksi_train) DIABAIKAN di split eksplisit; pakai flag fraksi=<f>.\n";
+
     std::cout << "  " << train_tokens.size() << " token training, " << val_tokens.size() << " token validasi";
     if (fraksi_train < 1.0) std::cout << "  (train dipotong ke " << fraksi_train << "x)";
+    if (fraksi_rata < 1.0) std::cout << "  (train diambil rata " << fraksi_rata << "x per blok 1 Mi token)";
     if (tambahan_mb > 0.0) std::cout << "  (+" << tambahan_mb << " MB korpus tambahan)";
     std::cout << "\n\n";
 
@@ -637,11 +664,13 @@ int main(int argc, char** argv) {
     //                 4,3x) -- model LEBAR mulai lebih timpang. Embedding tak ikut (lookup, bukan matmul). Hanya
     //                 berlaku untuk model BARU (resume memuat bobot dari checkpoint).
     //   clip=<x>    : ambang norma gradien (bawaan 200).
+    //   fraksi=<f>  : (26 Des 2026) pakai f bagian data training, diambil rata per blok 1 Mi token (lihat pemuatan data).
     for (int a = 22; a < argc; ++a) {
         const std::string f = argv[a];
         if (f == "init_fanin") INIT_FANIN = true;
         else if (f.rfind("clip=", 0) == 0) g_ambang_clip = std::stod(f.substr(5));
-        else { std::cerr << "flag tak dikenal: " << f << " (init_fanin | clip=<x>)\n"; return 1; }
+        else if (f.rfind("fraksi=", 0) == 0) {}   // sudah dipakai saat memuat data (lihat FLAG fraksi=<f> di atas)
+        else { std::cerr << "flag tak dikenal: " << f << " (init_fanin | clip=<x> | fraksi=<f>)\n"; return 1; }
     }
     std::cout << "Init: " << (INIT_FANIN ? "BERSKALA FAN-IN" : "tetap +/-0,1 (bawaan)") << " | ambang clip " << g_ambang_clip
               << " | offset " << (OFFSET_ACAK ? "ACAK per epoch" : "tetap") << "\n";

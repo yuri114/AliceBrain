@@ -102,6 +102,12 @@ boleh diuji sebagai pengaturan belajar di lintasan uji. Sejak 26 Des peta jalan 
 dihitung lebih cepat) dan **algoritma** (loss lebih rendah untuk komputasi yang sama). Tujuannya algoritma paling efisien
 untuk model ini sendiri, dengan algoritma dan kernel dirancang bersama.
 
+Persiapan lintasan uji (26 Des) menemukan dua hal sebelum run pertama. Argumen `fraksi_train` pada pretraining ternyata
+diam-diam diabaikan bila berkas validasi diberikan terpisah, yang selalu dipakai sejak Agustus. Selain itu, korpus pretraining
+diawali ~5,8% sumber lain (pasangan percakapan terjemahan formal), sehingga memotong bagian awal korpus akan menggeser campuran
+datanya. Pretraining kini punya flag `fraksi=<f>` yang mengambil data secara rata dari seluruh korpus, dan argumen lama
+memberi peringatan bila diisi. Tanpa flag, hasilnya sama seperti sebelumnya.
+
 Kemajuan langkah 2: kernel matmul baru sudah lolos uji ketepatan (galat ≤ 1,6e-6) dan memangkas waktu per langkah
 53 → 44 ms (1,21×). Profil sesudahnya: kepala keluaran 31% waktu, matmul blok ~57%, atensi ~10%, Adam ~12%.
 Penyimpanan float untuk bobot induk, state optimizer, embedding, dan aliran residual (sakelar `-DGK_SIMPAN_F32`) juga

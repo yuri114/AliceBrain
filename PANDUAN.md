@@ -109,7 +109,7 @@ Arti argumen (urut):
 | 5 | `4` | jumlah epoch |
 | 6 | `1.0` | skala LR untuk ronde lanjutan (biarkan 1.0) |
 | 7 | `64` | panjang konteks (token) |
-| 8 | `1.0` | fraksi data training yang dipakai (mis. 0.5 = separuh awal); validasi tidak terpengaruh |
+| 8 | `1.0` | biarkan 1.0. Hanya berlaku di mode lama tanpa berkas validasi terpisah; untuk memakai sebagian data, pakai flag `fraksi=<f>` |
 | 9 | `0` | korpus tambahan (MB), biarkan 0 |
 | 10 | `356` | d_model |
 | 11 | `1424` | d_ff (biasanya 4 × d_model) |
@@ -121,7 +121,7 @@ Arti argumen (urut):
 | 19 | `4` | kedalaman awal; samakan dengan argumen 14 agar langsung melatih semua layer |
 | 20 | `-` | offset chunk: `-` tetap, `offset_acak` acak per epoch |
 | 21 | `16` | batch (chunk per langkah, 1–256) |
-| 22+ | | flag opsional: `init_fanin`, `clip=<x>` |
+| 22+ | | flag opsional: `init_fanin`, `clip=<x>`, `fraksi=<f>` (pakai f bagian data training, diambil rata dari seluruh korpus supaya campuran sumbernya tetap; validasi tidak terpengaruh) |
 
 Jumlah head selalu 4, jadi d_model harus habis dibagi 4.
 

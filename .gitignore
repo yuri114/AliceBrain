@@ -74,6 +74,7 @@
 !/banding_presisi.py
 !/kuantisasi_simpan.py
 !/kuantisasi_simulasi.py
+!/ringkas_lintasan_uji.py
 # uji kesetaraan exe (audit 8 Des): skripnya saja, keluaran build_uji/out & exe TIDAK
 !/build_uji/
 /build_uji/*
