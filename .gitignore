@@ -69,6 +69,11 @@
 !/build_gpu.ps1
 !/build_gpu.sh
 !/MIGRASI_LINUX.md
+# 26 Des 2026: panduan pemakaian + alat yang dirujuk panduan
+!/PANDUAN.md
+!/banding_presisi.py
+!/kuantisasi_simpan.py
+!/kuantisasi_simulasi.py
 # uji kesetaraan exe (audit 8 Des): skripnya saja, keluaran build_uji/out & exe TIDAK
 !/build_uji/
 /build_uji/*

@@ -130,7 +130,10 @@ run validasi penuh 26 Des: **SETARA** dengan acuan FP64 dan p1 (val pretraining 
 set kontrol t4 1,9415 vs 1,9400/1,9429; semua selisih jauh di bawah batas ±0,010 yang dipra-registrasi), sehingga **paket 3 menjadi produksi sejak 26 Des**. Calon paket 4 (disiapkan 26 Des, belum diukur di daya penuh): alat
 `engine_gpu/sapu_mm.cu` merekam ke-75 panggilan matmul satu langkah, lalu menguji ulang tiap bentuk dengan semua ukuran ubin
 dan pembagian split-K. Pilihan tercepat ditulis ke tabel tetap (`-DGK_MM_TABEL`, `engine_gpu/gpu_mm_tabel.cuh`). Ganti ubin
-dengan S yang sama ternyata **identik bit**, jadi sebagian percepatan bisa dipasang tanpa run validasi (mode `identik`). Sisa terbesar: matmul ~75% waktu (matmul besar sudah 5,5 dari 6,4 TFLOPS cuBLAS), sehingga
+dengan S yang sama ternyata **identik bit**, jadi sebagian percepatan bisa dipasang tanpa run validasi (mode `identik`). Supaya mudah pindah GPU, heuristik split-K kini membaca
+jumlah SM dari GPU saat program jalan (dulu tertanam 30 SM milik RTX 3060 Laptop; di GPU ini hasilnya identik bit), dan tabel
+menyimpan nama serta jumlah SM GPU tempat ia diukur. Di GPU lain tabel diabaikan dengan peringatan. Alur di GPU NVIDIA baru:
+build, jalankan `sapu_mm.exe` (sekitar 10 menit), lalu latih. Sisa terbesar: matmul ~75% waktu (matmul besar sudah 5,5 dari 6,4 TFLOPS cuBLAS), sehingga
 percepatan besar berikutnya praktis hanya lewat tensor core, yang mengubah numerik dan butuh run validasi tersendiri.
 Pengukuran sesudahnya: TF32 hampir tak membantu di bentuk matriks ini (1,0–1,3×). BF16 memangkas langkah 24 → 18 ms (−26%,
 prototipe kernel sudah benar), tapi galat gradiennya 4–9% per langkah (FP32: ~0,0001%), jadi baru boleh dipakai sesudah run
@@ -149,6 +152,8 @@ parameter sejauh ini setara, tapi langkah yang menyentuh bobot induk dan embeddi
 4. **Kendali** — menjalankan aksi di komputer, misalnya menggerakkan kursor. *(tujuan jangka panjang)*
 
 ## Build
+
+Langkah lengkap dari build sampai training, inferensi, kuantisasi, dan pindah GPU ada di **[PANDUAN.md](PANDUAN.md)**.
 
 Butuh CUDA Toolkit dan compiler C++17. Jalankan dari root repo:
 

@@ -142,6 +142,13 @@ inline void gk_cabang_utama() {}
 inline void gk_cabang_gabung() {}
 #define GK_ALIRAN 0
 #endif
+// Jumlah SM GPU aktif (26 Des 2026, paket 4): dibaca sekali saat program jalan. Heuristik split-K dulu menanam 30 SM
+// (RTX 3060 Laptop); di GPU itu hasilnya tetap persis sama (2 x 30 = 60, 4 x 30 = 120), di GPU lain sasaran blok ikut menyesuaikan.
+inline int gk_jumlah_sm() {
+    static int v = [] { int dev = 0, n = 0; CUDA_CHECK(cudaGetDevice(&dev));
+                        CUDA_CHECK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n > 0 ? n : 30; }();
+    return v;
+}
 // Ruang kerja parsial split-K, tumbuh sesuai kebutuhan (tak pernah dibebaskan). Satu per aliran (GK_CABANG).
 inline double* gk_ruang_parsial(size_t n_double) {
     static double* buf[2] = {nullptr, nullptr};
@@ -197,7 +204,7 @@ inline void gpu_mm_df64(const float* a, int sa_i, int sa_q, long long strideA,
     }
 #endif
     dim3 block(GK_TS, GK_TS);
-    const int SASARAN = 120;   // ~4 blok per SM di 30 SM
+    const int SASARAN = 4 * gk_jumlah_sm();   // ~4 blok per SM (dulu tertanam 120 = 4 x 30 SM)
     const long long ubin4 = (long long)((m + 63) / 64) * ((n + 63) / 64) * batch;
     const bool pakai4 = ubin4 >= SASARAN / 2;
     const int ub = pakai4 ? GK_TS * GK_RB : GK_TS;

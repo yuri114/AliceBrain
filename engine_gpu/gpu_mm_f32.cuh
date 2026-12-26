@@ -126,6 +126,29 @@ static const GkKonfigMM GK_KONFIG_MM[] = {{64, 64}, {128, 128}, {128, 64}, {64, 
 #else
 #include "gpu_mm_tabel.cuh"
 #endif
+// Tabel hanya sah di GPU tempat ia diukur (nama + jumlah SM). GPU lain -> peringatan sekali, tabel diabaikan, heuristik dipakai.
+#include <cstring>
+inline bool gk_tabel_cocok_gpu() {
+    static bool v = [] {
+        if (GK_TABEL_MM[0].m == 0) return false;   // tabel kosong
+        int dev = 0; cudaDeviceProp pr; CUDA_CHECK(cudaGetDevice(&dev)); CUDA_CHECK(cudaGetDeviceProperties(&pr, dev));
+        const bool cocok = std::strcmp(pr.name, GK_TABEL_GPU_NAMA) == 0 && pr.multiProcessorCount == GK_TABEL_GPU_SM;
+        if (!cocok) std::fprintf(stderr, "PERINGATAN: tabel matmul diukur di \"%s\" (%d SM), GPU ini \"%s\" (%d SM) -> tabel DIABAIKAN,"
+                                         " pakai heuristik. Jalankan sapu_mm.exe untuk membuat tabel GPU ini.\n",
+                                 GK_TABEL_GPU_NAMA, GK_TABEL_GPU_SM, pr.name, pr.multiProcessorCount);
+        return cocok; }();
+    return v;
+}
+inline bool gk_tabel_cari(int m, int n, int K, int batch, bool ta, bool tb, bool seg, int& k, int& S) {
+    if (!gk_tabel_cocok_gpu()) return false;
+    for (const auto& e : GK_TABEL_MM) {
+        if (e.m == 0) break;
+        if (e.m == m && e.n == n && e.K == K && e.batch == batch && e.ta == ta && e.tb == tb && e.seg == seg) {
+            k = e.k; S = e.S; return true;
+        }
+    }
+    return false;
+}
 #endif
 inline int gk_paksa_konfig() {
     static int v = [] { const char* e = std::getenv("GK_MM_KONFIG"); return e ? std::atoi(e) : -1; }();
@@ -148,16 +171,17 @@ inline void gk_mm_f32_v2_jalan(int k, const float* a, int sa_i, int sa_q, long l
                                float* c, long long strideC, int m, int n, int K, int batch, bool akumulasi,
                                int segL, long long segA, long long segB, int S);
 // Pemilih S split-K heuristik (dipisah 26 Des 2026 tanpa mengubah isinya, supaya alat sapu_mm.cu bisa melaporkan pilihan produksi).
-#ifndef GK_MM_SASARAN
-#define GK_MM_SASARAN 60
-#endif
 #ifndef GK_MM_K_POTONG
 #define GK_MM_K_POTONG 512
 #endif
 inline int gk_mm_pilih_S(int k, int m, int n, int K, int batch) {
     const auto& g = GK_KONFIG_MM[k];
     const long long ubin = (long long)((m + g.bm - 1) / g.bm) * ((n + g.bn - 1) / g.bn) * batch;
-    const int SASARAN = GK_MM_SASARAN;          // ~2 blok 256 thread per SM di 30 SM. 25 Des: 30 = sama, 120/180 = +3,4/+4,7 ms -> tetap 60
+#ifdef GK_MM_SASARAN
+    const int SASARAN = GK_MM_SASARAN;          // timpa manual (uji)
+#else
+    const int SASARAN = 2 * gk_jumlah_sm();     // ~2 blok 256 thread per SM (dulu tertanam 60 = 2 x 30 SM). 25 Des: 30 = sama, 120/180 = +3,4/+4,7 ms
+#endif
     int S = 1;
     if (ubin < SASARAN && K >= 256) S = std::max(1, std::min({(int)((SASARAN + ubin - 1) / ubin), K / 128, 16}));
     // Batas panjang reduksi FP32 per potongan (K2, 23 Des 2026): kepala dx punya K = vocab 8000; tanpa batas ini v2 memotong

@@ -31,6 +31,14 @@ elif [ "$PRESISI" = "p2" ]; then SAKELAR="-DGK_MM_F32 -DGK_KEPALA_F32 -DGK_SIMPA
 elif [ "$PRESISI" = "p3" ]; then SAKELAR="-DGK_MM_F32 -DGK_KEPALA_F32 -DGK_SIMPAN_F32 -DGK_MM_V2 -DGK_LN_V2 -DGK_ATN_V2 -DGK_ARENA -DGK_FFN_V2 -DGK_LOGIT_TEMPAT -DGK_MM_V3 -DGK_CABANG -DGK_PARSIAL_F32 -DGK_LN_F32"; HASH="$HASH-p3"   # PRODUKSI 26 Des: LN float, lolos validasi penuh (SETARA)
 elif [ "$PRESISI" = "df64" ]; then SAKELAR=""
 else echo "PRESISI harus f32, p1, p2, p3 atau df64"; exit 1; fi
+# 26 Des 2026 (paket 4, opsional): TABEL=1 -> konfig/S matmul per bentuk dari engine_gpu/gpu_mm_tabel.cuh (hasil sapu_mm.exe;
+#   hanya berlaku di GPU tempat tabel diukur). ALAT=1 -> ikut bangun alat ukur: sapu_mm, bench_langkah, uji_presisi (GPU) dan
+#   latih_vocab (CPU). Lihat PANDUAN.md.
+SAKELAR_DASAR="$SAKELAR"
+if [ "${TABEL:-0}" = "1" ]; then
+    if [ "$PRESISI" = "df64" ] || [ "$PRESISI" = "f32" ]; then echo "TABEL=1 butuh PRESISI p1, p2 atau p3"; exit 1; fi
+    SAKELAR="$SAKELAR -DGK_MM_TABEL"; HASH="$HASH-tabel"
+fi
 mkdir -p "$KELUAR"
 gagal=0
 bangun() {  # $1 = perintah compiler (tanpa -o), $2 = sumber, $3 = nama keluaran
@@ -49,4 +57,13 @@ bangun "$NVCC" engine_gpu/latih_dpo_gpu.cu      latih_dpo_gpu.exe
 bangun "$GXX"  buat_sft.cpp                     buat_sft.exe
 bangun "$GXX"  generate_konteks.cpp             generate_konteks.exe
 bangun "$GXX"  generate_ringan.cpp              generate_ringan.exe
+if [ "${ALAT:-0}" = "1" ]; then
+    NVCC_DASAR="nvcc -O2 -std=c++17 -diag-suppress 221,177 $SAKELAR_DASAR"
+    if [ -n "$SAKELAR_DASAR" ] && [ "$PRESISI" != "f32" ]; then
+        bangun "$NVCC_DASAR -DGK_MM_CATAT" engine_gpu/sapu_mm.cu sapu_mm.exe     # selalu TANPA tabel (pembanding = heuristik)
+    fi
+    bangun "$NVCC -Iengine_gpu" engine_gpu/bench_langkah.cu bench_langkah.exe
+    bangun "$NVCC" engine_gpu/uji_presisi.cu   uji_presisi.exe
+    bangun "g++ -O2 -std=c++17" tokenizer/latih_vocab.cpp latih_vocab.exe
+fi
 exit $gagal

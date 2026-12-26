@@ -49,6 +49,8 @@ int main(int argc, char** argv) {
     const std::string MODE = argc > 8 ? argv[8] : "semua";
     if (MODE != "semua" && MODE != "identik") { std::fprintf(stderr, "mode harus semua atau identik\n"); return 1; }
     const int H = 4, T = 64, V = 8000;
+    cudaDeviceProp pr; { int dev = 0; CUDA_CHECK(cudaGetDevice(&dev)); CUDA_CHECK(cudaGetDeviceProperties(&pr, dev)); }
+    std::printf("== GPU: %s, %d SM (tabel hanya akan dipakai di GPU yang sama)\n", pr.name, pr.multiProcessorCount);
     std::printf("== keadaan GPU (klok SM, klok memori, batas daya) di awal:\n"); std::fflush(stdout);
     std::system("nvidia-smi --query-gpu=clocks.sm,clocks.mem,clocks.max.mem,power.limit --format=csv,noheader");
 
@@ -184,11 +186,13 @@ int main(int argc, char** argv) {
         FILE* f = std::fopen(KELUAR.c_str(), "w");
         if (!f) { std::perror(KELUAR.c_str()); return 1; }
         std::fprintf(f, "// TABEL MATMUL PAKET 4 (calon) -- DITULIS OLEH ALAT engine_gpu/sapu_mm.cu, jangan disunting tangan.\n"
-                        "// Dipakai hanya bila dibangun dgn -DGK_MM_TABEL. Bentuk: d%d ff%d L%d batch %d, batas parsial %.1f MiB, mode %s.\n"
+                        "// Dipakai hanya bila dibangun dgn -DGK_MM_TABEL, dan hanya di GPU yang namanya & jumlah SM-nya sama dgn di bawah.\n"
+                        "// Bentuk: d%d ff%d L%d batch %d, batas parsial %.1f MiB, mode %s.\n"
                         "// Matmul per langkah (berurutan): heuristik %.2f ms -> tabel %.2f ms.\n#pragma once\n"
+                        "#define GK_TABEL_GPU_NAMA \"%s\"\n#define GK_TABEL_GPU_SM %d\n"
                         "struct GkTabelMM { int m, n, K, batch; signed char ta, tb, seg, k, S; };\n"
                         "// ta = operand A ber-stride 1 di sumbu K (pola \"A\"), tb = operand B ber-stride 1 di sumbu N (pola \"B\"), seg = K bersegmen.\n"
-                        "static const GkTabelMM GK_TABEL_MM[] = {\n", D, F, L, B, BATAS_MIB, MODE.c_str(), tot_prod, tot_best);
+                        "static const GkTabelMM GK_TABEL_MM[] = {\n", D, F, L, B, BATAS_MIB, MODE.c_str(), tot_prod, tot_best, pr.name, pr.multiProcessorCount);
         int n = 0;
         for (const auto& h : hasil) {
             if (h.k_best == h.k_prod && h.S_best == h.S_prod) continue;
@@ -198,11 +202,7 @@ int main(int argc, char** argv) {
                          h.identik ? " identik bit" : " UBAH NUMERIK");
             ++n;
         }
-        std::fprintf(f, "    {0, 0, 0, 0, 0, 0, 0, 0, 0}   // penutup\n};\n"
-                        "inline bool gk_tabel_cari(int m, int n, int K, int batch, bool ta, bool tb, bool seg, int& k, int& S) {\n"
-                        "    for (const auto& e : GK_TABEL_MM) {\n        if (e.m == 0) break;\n"
-                        "        if (e.m == m && e.n == n && e.K == K && e.batch == batch && e.ta == ta && e.tb == tb && e.seg == seg) {\n"
-                        "            k = e.k; S = e.S; return true;\n        }\n    }\n    return false;\n}\n");
+        std::fprintf(f, "    {0, 0, 0, 0, 0, 0, 0, 0, 0}   // penutup\n};\n");
         std::fclose(f);
         std::printf("== tabel ditulis: %s (%d entri)\n", KELUAR.c_str(), n);
     }
