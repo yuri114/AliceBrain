@@ -112,6 +112,7 @@ Tahap pertama lintasan uji (d356, 26 Des) selesai. Tiga seed baseline memberi va
 sehingga ambang menang dikunci **0,010** sebelum kandidat pertama. LR 0,0008 setara dengan 0,0012 (beda +0,0015), sedangkan
 LR 0,0018 tidak stabil (norma gradien sampai 24.902, val 3,0993). LR baseline tetap 0,0012: berada di dataran, tapi dekat
 tepi stabilitas.
+Di model kecil d232 (4,5 jt param), LR 0,0024 juga setara dengan 0,0012 (beda +0,0069), jadi LR 0,0012 dipakai di kedua ukuran.
 
 Kemajuan langkah 2: kernel matmul baru sudah lolos uji ketepatan (galat ≤ 1,6e-6) dan memangkas waktu per langkah
 53 → 44 ms (1,21×). Profil sesudahnya: kepala keluaran 31% waktu, matmul blok ~57%, atensi ~10%, Adam ~12%.
