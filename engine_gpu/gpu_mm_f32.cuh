@@ -118,6 +118,15 @@ struct GkKonfigMM { int bm, bn; };
 static const GkKonfigMM GK_KONFIG_MM[] = {{64, 64}, {128, 128}, {128, 64}, {64, 128}, {64, 64}};
 // 1: 128x128 BK8  8x8/thread 256 thr | 2: 128x64 BK16 8x4 256 | 3: 64x128 BK16 4x8 256 | 4: 64x64 BK16 4x4 256 (v2, prefetch)
 
+#ifdef GK_MM_TABEL
+// PAKET 4 (26 Des 2026, calon, UBAH NUMERIK bila S berbeda dari heuristik): (konfig, S) per bentuk dari tabel hasil alat
+// sapu_mm.cu (diukur di 80 W). Bentuk yang tak ada di tabel tetap memakai heuristik di bawah.
+#ifdef GK_MM_TABEL_BERKAS   // berkas tabel lain (uji), mis. -DGK_MM_TABEL_BERKAS=\"/jalur/tabel.cuh\"
+#include GK_MM_TABEL_BERKAS
+#else
+#include "gpu_mm_tabel.cuh"
+#endif
+#endif
 inline int gk_paksa_konfig() {
     static int v = [] { const char* e = std::getenv("GK_MM_KONFIG"); return e ? std::atoi(e) : -1; }();
     return v;
@@ -138,26 +147,32 @@ inline void gk_mm_f32_v2_jalan(int k, const float* a, int sa_i, int sa_q, long l
                                const float* b, int sb_q, int sb_j, long long strideB,
                                float* c, long long strideC, int m, int n, int K, int batch, bool akumulasi,
                                int segL, long long segA, long long segB, int S);
-// Jalankan konfigurasi k (1..4). Split-K bila blok terlalu sedikit utk mengisi GPU (deterministik: parsial double + reduksi berurutan).
-inline void gpu_mm_f32_v2(int k, const float* a, int sa_i, int sa_q, long long strideA,
-                          const float* b, int sb_q, int sb_j, long long strideB,
-                          float* c, long long strideC, int m, int n, int K, int batch, bool akumulasi,
-                          int segL, long long segA, long long segB) {
-    const auto& g = GK_KONFIG_MM[k];
-    const long long ubin = (long long)((m + g.bm - 1) / g.bm) * ((n + g.bn - 1) / g.bn) * batch;
+// Pemilih S split-K heuristik (dipisah 26 Des 2026 tanpa mengubah isinya, supaya alat sapu_mm.cu bisa melaporkan pilihan produksi).
 #ifndef GK_MM_SASARAN
 #define GK_MM_SASARAN 60
 #endif
+#ifndef GK_MM_K_POTONG
+#define GK_MM_K_POTONG 512
+#endif
+inline int gk_mm_pilih_S(int k, int m, int n, int K, int batch) {
+    const auto& g = GK_KONFIG_MM[k];
+    const long long ubin = (long long)((m + g.bm - 1) / g.bm) * ((n + g.bn - 1) / g.bn) * batch;
     const int SASARAN = GK_MM_SASARAN;          // ~2 blok 256 thread per SM di 30 SM. 25 Des: 30 = sama, 120/180 = +3,4/+4,7 ms -> tetap 60
     int S = 1;
     if (ubin < SASARAN && K >= 256) S = std::max(1, std::min({(int)((SASARAN + ubin - 1) / ubin), K / 128, 16}));
     // Batas panjang reduksi FP32 per potongan (K2, 23 Des 2026): kepala dx punya K = vocab 8000; tanpa batas ini v2 memotong
     // jadi 3 x ~2700 suku dan galat gradien ln_akhir naik 1e-6 -> 4e-5. Potongan <= GK_MM_K_POTONG menyamai jalur tervalidasi
     // (16 x 500). Parsial tetap double, reduksi berurutan -> deterministik.
-#ifndef GK_MM_K_POTONG
-#define GK_MM_K_POTONG 512
-#endif
     S = std::max(S, std::min(16, (K + GK_MM_K_POTONG - 1) / GK_MM_K_POTONG));
+    return S;
+}
+// Jalankan konfigurasi k (1..4). Split-K bila blok terlalu sedikit utk mengisi GPU (deterministik: parsial double + reduksi berurutan).
+inline void gpu_mm_f32_v2(int k, const float* a, int sa_i, int sa_q, long long strideA,
+                          const float* b, int sb_q, int sb_j, long long strideB,
+                          float* c, long long strideC, int m, int n, int K, int batch, bool akumulasi,
+                          int segL, long long segA, long long segB) {
+    const auto& g = GK_KONFIG_MM[k];
+    int S = gk_mm_pilih_S(k, m, n, K, batch);
 #ifdef GK_PARSIAL_HEMAT
     // 25 Des 2026: ruang parsial split-K dibatasi. Kepala dX (1024x356, K=8000, S=16) & dEmb (8000x356, K=1024, S=2) masing2
     // butuh ~44 MiB double. Baris dipotong jadi beberapa peluncuran dgn S & pembagian K yg SAMA -> tiap elemen dihitung &

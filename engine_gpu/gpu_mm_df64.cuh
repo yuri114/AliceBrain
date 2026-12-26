@@ -157,6 +157,14 @@ inline double* gk_ruang_parsial(size_t n_double) {
 #if defined(GK_MM_F32) && defined(GK_MM_V2)
 #include "gpu_mm_f32.cuh"   // kernel FP32 v2 (ubin besar + double buffering), 22 Des 2026
 #endif
+#ifdef GK_MM_CATAT
+// 26 Des 2026 (paket 4, HANYA build alat sapu_mm.cu): catat argumen persis tiap panggilan matmul supaya bisa diputar ulang.
+#include <vector>
+struct GkPanggilMM { const float* a; int sa_i, sa_q; long long strideA; const float* b; int sb_q, sb_j; long long strideB;
+                     float* c; long long strideC; int m, n, K, batch; bool akumulasi; int segL; long long segA, segB; };
+inline std::vector<GkPanggilMM>& gk_catatan_mm() { static std::vector<GkPanggilMM> v; return v; }
+inline bool& gk_catat_aktif() { static bool b = false; return b; }
+#endif
 inline void gpu_mm_df64(const float* a, int sa_i, int sa_q, long long strideA,
                         const float* b, int sb_q, int sb_j, long long strideB,
                         float* c, long long strideC, int m, int n, int K, int batch, bool akumulasi,
@@ -165,8 +173,24 @@ inline void gpu_mm_df64(const float* a, int sa_i, int sa_q, long long strideA,
     GK_JAM("mm " + std::to_string(m) + "x" + std::to_string(n) + " K" + std::to_string(K) + " z" + std::to_string(batch)
            + (sa_q == 1 ? " A" : " At") + (sb_j == 1 ? " B" : " Bt") + (segL > 0 ? " seg" : ""));
 #endif
-#if defined(GK_MM_F32) && defined(GK_MM_V2)
+#ifdef GK_MM_CATAT
+    if (gk_catat_aktif()) gk_catatan_mm().push_back({a, sa_i, sa_q, strideA, b, sb_q, sb_j, strideB, c, strideC, m, n, K, batch,
+                                                     akumulasi, segL, segA, segB});
+#endif
+    int tk = -1;   // GK_MM_TABEL: konfig dari tabel (0 = paksa kernel lama di bawah), -1 = tak ada di tabel
+    (void)tk;
+#if defined(GK_MM_F32) && defined(GK_MM_V2) && defined(GK_MM_TABEL)
     {
+        int tS = 1;
+        if (gk_tabel_cari(m, n, K, batch, sa_q == 1, sb_j == 1, segL > 0, tk, tS) && tk > 0) {
+            gk_mm_f32_v2_jalan(tk, a, sa_i, sa_q, strideA, b, sb_q, sb_j, strideB, c, strideC, m, n, K, batch, akumulasi,
+                               segL, segA, segB, tS);
+            return;
+        }
+    }
+#endif
+#if defined(GK_MM_F32) && defined(GK_MM_V2)
+    if (tk != 0) {
         const int k = gk_pilih_konfig(m, n, K, batch);
         if (k > 0) { gpu_mm_f32_v2(k, a, sa_i, sa_q, strideA, b, sb_q, sb_j, strideB, c, strideC, m, n, K, batch, akumulasi,
                                    segL, segA, segB); return; }

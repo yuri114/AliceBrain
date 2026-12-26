@@ -120,7 +120,10 @@ sejak dulu). Uji pendek dengan program sungguhan memberi angka loss, skor, dan a
 24,4 ms dan VRAM 624 → 440 MiB.** Sejak 25 Des malam produksi juga menyimpan parsial split-K sebagai float
 (`-DGK_PARSIAL_F32`, tetap identik bit): −1,1 ms dan −26 MiB lagi, jadi sekitar 22,9 ms dan 414 MiB. Paket 3 (ditambah LayerNorm float, mengubah numerik, ~21,8 ms per langkah) lolos
 run validasi penuh 26 Des: **SETARA** dengan acuan FP64 dan p1 (val pretraining 2,6084 vs 2,6116/2,6125, val SFT 1,9040 vs 1,9046/1,9035,
-set kontrol t4 1,9415 vs 1,9400/1,9429; semua selisih jauh di bawah batas ±0,010 yang dipra-registrasi), sehingga **paket 3 menjadi produksi sejak 26 Des**. Sisa terbesar: matmul ~75% waktu (matmul besar sudah 5,5 dari 6,4 TFLOPS cuBLAS), sehingga
+set kontrol t4 1,9415 vs 1,9400/1,9429; semua selisih jauh di bawah batas ±0,010 yang dipra-registrasi), sehingga **paket 3 menjadi produksi sejak 26 Des**. Calon paket 4 (disiapkan 26 Des, belum diukur di daya penuh): alat
+`engine_gpu/sapu_mm.cu` merekam ke-75 panggilan matmul satu langkah, lalu menguji ulang tiap bentuk dengan semua ukuran ubin
+dan pembagian split-K. Pilihan tercepat ditulis ke tabel tetap (`-DGK_MM_TABEL`, `engine_gpu/gpu_mm_tabel.cuh`). Ganti ubin
+dengan S yang sama ternyata **identik bit**, jadi sebagian percepatan bisa dipasang tanpa run validasi (mode `identik`). Sisa terbesar: matmul ~75% waktu (matmul besar sudah 5,5 dari 6,4 TFLOPS cuBLAS), sehingga
 percepatan besar berikutnya praktis hanya lewat tensor core, yang mengubah numerik dan butuh run validasi tersendiri.
 Pengukuran sesudahnya: TF32 hampir tak membantu di bentuk matriks ini (1,0–1,3×). BF16 memangkas langkah 24 → 18 ms (−26%,
 prototipe kernel sudah benar), tapi galat gradiennya 4–9% per langkah (FP32: ~0,0001%), jadi baru boleh dipakai sesudah run
