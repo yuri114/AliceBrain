@@ -91,7 +91,7 @@ state optimizer masih double. Checkpoint 72 MB.
 | 1 | ~~Validasi engine FP32~~ **selesai, setara** | engine cepat jadi produksi |
 | 2 | ~~Kernel matmul baru, kepala keluaran membaca float, Adam satu kernel, sinkronisasi CPU–GPU dikurangi, bobot induk dan state optimizer float, aliran residual float~~ **selesai, setara** | ~1,5–2× lebih cepat; memori training 32 → 16–20 byte per parameter |
 | 3 | Kuantisasi per matriks berdasarkan sensitivitas; embedding token sering presisi tinggi, token langka 4-bit (tanpa training) | **selesai di CPU:** berkas 72 MB → 9 MB (INT8, tanpa kerugian) atau 5,8 MB (campuran, loss +0,005); inferensi CPU memegang bobot 8/4-bit di memori (RAM 41 → 17–22 MB, identik bit); versi GPU belum |
-| 4 | Paket 4: ukuran ubin dan split-K matmul dipilih per bentuk dari tabel hasil sapuan (`sapu_mm.cu`) | **berikutnya** (perlu charger 220 W); pilihan yang identik bit tidak butuh run validasi |
+| 4 | ~~Paket 4: ukuran ubin dan split-K matmul dipilih per bentuk dari tabel hasil sapuan (`sapu_mm.cu`)~~ **selesai, tidak dipasang** | langkah penuh tidak lebih cepat di GPU ini (terikat daya 80 W); alat tetap berguna untuk GPU lain |
 | 5 | Lintasan uji algoritma: run proksi 1 epoch (~40 menit), derau 3 seed, LR baseline dicek, waktu GPU setara | ambang menang ditetapkan sebelum kandidat pertama |
 | 6 | Kandidat algoritma, murah dulu: dimensi ramah kernel (d_head 89 → 88), RMSNorm, SwiGLU, RoPE, optimizer baru (Muon dkk.) | loss lebih rendah pada waktu GPU yang sama; pemenang dikonfirmasi run penuh dan diulang di model lebih kecil |
 | 7 | Tensor core BF16 sesudah arsitektur final, lalu tabel matmul disapu ulang | prototipe −26% per langkah; butuh run validasi |
@@ -131,13 +131,19 @@ sejak dulu). Uji pendek dengan program sungguhan memberi angka loss, skor, dan a
 24,4 ms dan VRAM 624 → 440 MiB.** Sejak 25 Des malam produksi juga menyimpan parsial split-K sebagai float
 (`-DGK_PARSIAL_F32`, tetap identik bit): −1,1 ms dan −26 MiB lagi, jadi sekitar 22,9 ms dan 414 MiB. Paket 3 (ditambah LayerNorm float, mengubah numerik, ~21,8 ms per langkah) lolos
 run validasi penuh 26 Des: **SETARA** dengan acuan FP64 dan p1 (val pretraining 2,6084 vs 2,6116/2,6125, val SFT 1,9040 vs 1,9046/1,9035,
-set kontrol t4 1,9415 vs 1,9400/1,9429; semua selisih jauh di bawah batas ±0,010 yang dipra-registrasi), sehingga **paket 3 menjadi produksi sejak 26 Des**. Calon paket 4 (disiapkan 26 Des, belum diukur di daya penuh): alat
+set kontrol t4 1,9415 vs 1,9400/1,9429; semua selisih jauh di bawah batas ±0,010 yang dipra-registrasi), sehingga **paket 3 menjadi produksi sejak 26 Des**. Paket 4 (26 Des): alat
 `engine_gpu/sapu_mm.cu` merekam ke-75 panggilan matmul satu langkah, lalu menguji ulang tiap bentuk dengan semua ukuran ubin
 dan pembagian split-K. Pilihan tercepat ditulis ke tabel tetap (`-DGK_MM_TABEL`, `engine_gpu/gpu_mm_tabel.cuh`). Ganti ubin
 dengan S yang sama ternyata **identik bit**, jadi sebagian percepatan bisa dipasang tanpa run validasi (mode `identik`). Supaya mudah pindah GPU, heuristik split-K kini membaca
 jumlah SM dari GPU saat program jalan (dulu tertanam 30 SM milik RTX 3060 Laptop; di GPU ini hasilnya identik bit), dan tabel
 menyimpan nama serta jumlah SM GPU tempat ia diukur. Di GPU lain tabel diabaikan dengan peringatan. Alur di GPU NVIDIA baru:
-build, jalankan `sapu_mm.exe` (sekitar 10 menit), lalu latih. Sisa terbesar: matmul ~75% waktu (matmul besar sudah 5,5 dari 6,4 TFLOPS cuBLAS), sehingga
+build, jalankan `sapu_mm.exe` (sekitar 10 menit), lalu latih. **Hasil di 80 W: tidak dipasang.** Diukur terpisah, tabel memangkas waktu matmul berurutan
+2,9% (identik bit) atau 11% (mengubah numerik). Tapi di langkah penuh selisihnya nol: dari 8 pasang bench bergantian,
+−0,02 ms (identik) dan +0,12 ms (semua), dengan galat baku ~0,6 ms. Penyebabnya, langkah training di laptop ini **terikat
+daya**: GPU menempel di batas 80 W, dan klok SM naik-turun 1.320–1.620 MHz. Kernel yang lebih cepat tapi memakai energi
+yang sama hanya membuat GPU menurunkan kloknya. Di mesin ini, percepatan berikutnya harus datang dari **mengurangi
+pekerjaan** (byte memori dan operasi lebih sedikit, misalnya BF16 atau algoritma yang lebih hemat), bukan dari menyetel
+ulang kernel yang sama. Sisa terbesar: matmul ~75% waktu (matmul besar sudah 5,5 dari 6,4 TFLOPS cuBLAS), sehingga
 percepatan besar berikutnya praktis hanya lewat tensor core, yang mengubah numerik dan butuh run validasi tersendiri.
 Pengukuran sesudahnya: TF32 hampir tak membantu di bentuk matriks ini (1,0–1,3×). BF16 memangkas langkah 24 → 18 ms (−26%,
 prototipe kernel sudah benar), tapi galat gradiennya 4–9% per langkah (FP32: ~0,0001%), jadi baru boleh dipakai sesudah run
