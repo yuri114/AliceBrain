@@ -93,7 +93,7 @@ state optimizer masih double. Checkpoint 72 MB.
 | 3 | Kuantisasi per matriks berdasarkan sensitivitas; embedding token sering presisi tinggi, token langka 4-bit (tanpa training) | **selesai di CPU:** berkas 72 MB → 9 MB (INT8, tanpa kerugian) atau 5,8 MB (campuran, loss +0,005); inferensi CPU memegang bobot 8/4-bit di memori (RAM 41 → 17–22 MB, identik bit); versi GPU belum |
 | 4 | ~~Paket 4: ukuran ubin dan split-K matmul dipilih per bentuk dari tabel hasil sapuan (`sapu_mm.cu`)~~ **selesai, tidak dipasang** | langkah penuh tidak lebih cepat di GPU ini (terikat daya 80 W); alat tetap berguna untuk GPU lain |
 | 5 | Lintasan uji algoritma: run proksi 1 epoch (~40 menit), derau 3 seed, LR baseline dicek, waktu GPU setara | ✓ selesai 27 Des: ambang dikunci 0,010, LR 0,0012 di d356 dan d232 |
-| 6 | Kandidat algoritma, murah dulu: dimensi ramah kernel (d_head 89 → 88), RMSNorm, SwiGLU, RoPE, optimizer baru (Muon dkk.) | loss lebih rendah pada waktu GPU yang sama; pemenang dikonfirmasi run penuh dan diulang di model lebih kecil |
+| 6 | Kandidat algoritma, murah dulu: ~~dimensi ramah kernel (d_head 89 → 88)~~ seri, RMSNorm, SwiGLU, RoPE, optimizer baru (Muon dkk.) | loss lebih rendah pada waktu GPU yang sama; pemenang dikonfirmasi run penuh dan diulang di model lebih kecil |
 | 7 | Tensor core BF16 sesudah arsitektur final, lalu tabel matmul disapu ulang | prototipe −26% per langkah; butuh run validasi |
 | 8 | Nanti, saat model besar: Adam 8-bit, gradient checkpointing; kuantisasi versi GPU | memori 2–4× lagi |
 
@@ -118,6 +118,11 @@ Kandidat pertama, A1, mengganti d_head 89 menjadi 88 (d352 ff1408, parameter −
 (r = 0,953), jauh melebihi pengurangan komputasinya, karena 88 kelipatan 4 sehingga kernel tidak jatuh ke jalur skalar.
 Supaya waktu GPU setara, baseline pembandingnya dijalankan dengan `fraksi=0.953`. Jalur kernel d_head 88 sudah dicek lawan
 FP64: galatnya setara dengan d356.
+
+Hasil A1 (27 Des): **seri, tidak dipakai**. Pada waktu GPU yang sama d352 lebih baik di kedua seed (−0,0108 dan −0,0050),
+tapi rata-ratanya −0,0079, di bawah ambang 0,010. Dimensi yang lebih kecil sedikit rugi per langkah, dan percepatan 4,7%
+cuma menebusnya. Temuan sampingan: memotong 4,7% data menaikkan val +0,018, jadi proksi 1 epoch sangat peka pada jumlah
+langkah dan perbandingan waktu setara memang wajib.
 
 Kemajuan langkah 2: kernel matmul baru sudah lolos uji ketepatan (galat ≤ 1,6e-6) dan memangkas waktu per langkah
 53 → 44 ms (1,21×). Profil sesudahnya: kepala keluaran 31% waktu, matmul blok ~57%, atensi ~10%, Adam ~12%.
