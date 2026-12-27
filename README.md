@@ -114,6 +114,11 @@ LR 0,0018 tidak stabil (norma gradien sampai 24.902, val 3,0993). LR baseline te
 tepi stabilitas.
 Di model kecil d232 (4,5 jt param), LR 0,0024 juga setara dengan 0,0012 (beda +0,0069), jadi LR 0,0012 dipakai di kedua ukuran. Derau antar-seed d232 lebih besar (SD 0,0070, tiga seed 2,8751 / 2,8754 / 2,8874).
 
+Kandidat pertama, A1, mengganti d_head 89 menjadi 88 (d352 ff1408, parameter −1,9%). Bentuk ini 4,7% lebih cepat per langkah
+(r = 0,953), jauh melebihi pengurangan komputasinya, karena 88 kelipatan 4 sehingga kernel tidak jatuh ke jalur skalar.
+Supaya waktu GPU setara, baseline pembandingnya dijalankan dengan `fraksi=0.953`. Jalur kernel d_head 88 sudah dicek lawan
+FP64: galatnya setara dengan d356.
+
 Kemajuan langkah 2: kernel matmul baru sudah lolos uji ketepatan (galat ≤ 1,6e-6) dan memangkas waktu per langkah
 53 → 44 ms (1,21×). Profil sesudahnya: kepala keluaran 31% waktu, matmul blok ~57%, atensi ~10%, Adam ~12%.
 Penyimpanan float untuk bobot induk, state optimizer, embedding, dan aliran residual (sakelar `-DGK_SIMPAN_F32`) juga

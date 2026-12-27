@@ -7,6 +7,7 @@
 #   a0_d356      baseline d356 LR 0,0012 seed 1337/1338/1339 (derau -> AMBANG), lalu cek LR 0,0008 & 0,0018 (seed 1337)
 #   a0_d232_lr   d232 (L4 d232 ff928) cek LR 0,0012 & 0,0024 (seed 1337)
 #   a0_d232 <lr> d232 seed 1338/1339 pada LR terpilih (mis. 0.0024); seed 1337-nya diambil dari a0_d232_lr
+#   a1           A1 d_head 89->88: kandidat d352 ff1408 lawan baseline d356 di fraksi 0,953 (waktu setara), seed 1337/1338
 #
 # PAKAI (sesudah commit, supaya cap versi bersih):  bash build_gpu.sh build_uji/lu && bash jalankan_lintasan_uji.sh a0_d356
 # JEDA: Ctrl+C atau pkill -f "checkpoints/lu_" (aman kapan pun)     LANJUT: jalankan perintah tahap yang sama lagi
@@ -52,6 +53,14 @@ case "$TAHAP" in
         run d232_${TAG}_s1338 1338 232 928 "$LR"
         run d232_${TAG}_s1339 1339 232 928 "$LR"
         ;;
-    *) echo "pakai: bash jalankan_lintasan_uji.sh a0_d356 | a0_d232_lr | a0_d232 <lr>"; exit 1 ;;
+    a1)
+        # A1 d_head 89 -> 88 (d352 ff1408). bench_langkah 220 W, 9 pasang bergantian (27 Des): r = 0,953 (d352 lebih cepat)
+        # -> waktu GPU setara: BASELINE d356 dijalankan di fraksi 0,953, kandidat penuh. Pembanding berpasangan seed 1337/1338.
+        run d356_lr0012f0953_s1337 1337 356 1424 0.0012 fraksi=0.953
+        run d356_a1d352_s1337      1337 352 1408 0.0012
+        run d356_lr0012f0953_s1338 1338 356 1424 0.0012 fraksi=0.953
+        run d356_a1d352_s1338      1338 352 1408 0.0012
+        ;;
+    *) echo "pakai: bash jalankan_lintasan_uji.sh a0_d356 | a0_d232_lr | a0_d232 <lr> | a1"; exit 1 ;;
 esac
 echo "TAHAP $TAHAP SELESAI -> python ringkas_lintasan_uji.py"

@@ -8,6 +8,9 @@ Pakai: python ringkas_lintasan_uji.py [--lr-dasar 0012] [--ambang <angka>]
   - Varian lain dibandingkan BERPASANGAN per seed dgn baseline seed yang sama:
       MENANG = rata-rata beda < -AMBANG DAN semua pasang membaik; KALAH = rata-rata > +AMBANG; selain itu SERI.
     Cek LR (varian lrXXXX lain, 1 seed) memakai aturan yang sama: ganti LR dasar hanya bila MENANG.
+  - Waktu GPU setara: kandidat yang lebih cepat dibandingkan dgn baseline di fraksi r, nama varian lr<LR>f<r 4 digit>
+    (mis. lr0012f0953 = fraksi=0.953). Pasangan kandidat -> baseline diatur di PEMBANDING di bawah. Baseline-fraksi sendiri
+    bukan kandidat: hanya dicetak sebagai info (beda lawan baseline penuh).
 """
 import argparse
 import glob
@@ -43,6 +46,10 @@ for r in runs.values():
         kel[(r["ukuran"], r["varian"])][r["seed"]] = r["val"]
 
 dasar = "lr" + a.lr_dasar
+# kandidat -> varian baseline pembandingnya (bawaan: baseline penuh lr<LR dasar>)
+PEMBANDING = {
+    "a1d352": dasar + "f0953",   # A1 d_head 89->88; r bench 220 W = 0,953 (27 Des)
+}
 sd = {}
 for (uk, var), d in sorted(kel.items()):
     if var == dasar and len(d) >= 2:
@@ -60,14 +67,18 @@ print("== perbandingan berpasangan (varian - baseline %s, seed sama)" % dasar)
 for (uk, var), d in sorted(kel.items()):
     if var == dasar:
         continue
-    b = kel.get((uk, dasar), {})
+    bf = re.fullmatch(re.escape(dasar) + r"f\d+", var) is not None   # baseline di fraksi r: info saja
+    pemb = dasar if bf else PEMBANDING.get(var, dasar)
+    b = kel.get((uk, pemb), {})
     pas = [(s, d[s] - b[s]) for s in sorted(d) if s in b]
     if not pas:
-        print("  %s %-14s belum ada pasangan baseline" % (uk, var))
+        print("  %s %-14s belum ada pasangan baseline (%s)" % (uk, var, pemb))
         continue
     rata = st.mean(x for _, x in pas)
     cek_lr = re.fullmatch(r"lr\d+", var) is not None   # cek LR baseline (d356 & d232): cukup 1 seed (seed 1337)
-    if ambang is None:
+    if bf:
+        put = "(info: baseline fraksi lawan baseline penuh, bukan kandidat)"
+    elif ambang is None:
         put = "(ambang belum ada)"
     elif not cek_lr and len(pas) < 2:
         put = "(menunggu seed kedua; kandidat wajib 2 seed berpasangan)"
@@ -77,4 +88,6 @@ for (uk, var), d in sorted(kel.items()):
         put = "KALAH"
     else:
         put = "SERI"
+    if pemb != dasar:
+        var = "%s vs %s" % (var, pemb)
     print("  %s %-14s %s | rata %+.4f -> %s" % (uk, var, " ".join("s%d %+.4f" % (s, x) for s, x in pas), rata, put))
