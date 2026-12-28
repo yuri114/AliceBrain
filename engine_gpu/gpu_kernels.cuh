@@ -422,8 +422,9 @@ __global__ void gk_layernorm_forward(const float* a, const float* gamma, const f
         c[i * n + j] = static_cast<float>(static_cast<double>(gamma[j]) * xh + static_cast<double>(beta[j]));
     }
 }
+// rms (A2, 27 Des 2026): 1 = RMSNorm -> dbeta tidak diisi (beta tak dipakai). Lihat gk_norma_rms.
 __global__ void gk_layernorm_backward_gamma_beta(const float* dc, const float* xhat,
-                                                   float* dgamma, float* dbeta, int m, int n) {
+                                                   float* dgamma, float* dbeta, int m, int n, int rms = 0) {
     int j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= n) return;
     double dg = 0.0, db = 0.0;
@@ -432,7 +433,7 @@ __global__ void gk_layernorm_backward_gamma_beta(const float* dc, const float* x
         db += static_cast<double>(dc[i * n + j]);
     }
     dgamma[j] += static_cast<float>(dg);
-    dbeta[j] += static_cast<float>(db);
+    if (!rms) dbeta[j] += static_cast<float>(db);
 }
 __global__ void gk_layernorm_backward_da(const float* dc, const float* gamma, const float* xhat,
                                           const float* invstd_arr, float* da, int m, int n) {
@@ -861,14 +862,19 @@ inline void gpu_zero_d(gk_r* buf, int total) { GK_JAM("lain: zero_d");
 // internal (attention/FFN) yang tetap float. Akumulasi internal (mean/var)
 // udah double dari perbaikan sebelumnya, sekarang tinggal terima input double
 // juga (gak perlu diconvert-turunkan ke float dulu sebelum masuk sini).
+// RMSNorm (A2, 27 Des 2026): bendera proses gk_norma_rms (diisi gpu_upload_model_from_cpu dari ModelTransformer::rms, berlaku
+// untuk SEMUA norma: ln1, ln2, ln_akhir). rms -> tanpa rata-rata, tanpa beta, backward tanpa suku sum(dxhat).
+inline bool gk_norma_rms = false;
 __global__ void gk_layernorm_forward_din(const gk_r* a, const float* gamma, const float* beta,
                                           float* c, float* invstd_arr, float* xhat,
-                                          int m, int n, float eps) {
+                                          int m, int n, float eps, int rms) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= m) return;
     double mean = 0.0;
-    for (int j = 0; j < n; ++j) mean += a[i * n + j];
-    mean /= n;
+    if (!rms) {
+        for (int j = 0; j < n; ++j) mean += a[i * n + j];
+        mean /= n;
+    }
     double var = 0.0;
     for (int j = 0; j < n; ++j) { double d = a[i * n + j] - mean; var += d * d; }
     var /= n;
@@ -877,20 +883,21 @@ __global__ void gk_layernorm_forward_din(const gk_r* a, const float* gamma, cons
     for (int j = 0; j < n; ++j) {
         double xh = (a[i * n + j] - mean) * invstd;
         xhat[i * n + j] = static_cast<float>(xh);
-        c[i * n + j] = static_cast<float>(static_cast<double>(gamma[j]) * xh + static_cast<double>(beta[j]));
+        c[i * n + j] = rms ? static_cast<float>(static_cast<double>(gamma[j]) * xh)
+                           : static_cast<float>(static_cast<double>(gamma[j]) * xh + static_cast<double>(beta[j]));
     }
 }
 inline void gpu_layernorm_forward_din(const gk_r* a, const float* gamma, const float* beta,
                                        float* c, float* invstd_arr, float* xhat, int m, int n) { GK_JAM("lain: layernorm_forward_din");
 #ifdef GK_LN_V2
-    gk_ln_fwd_v2_luncur<gk_r, float>(a, gamma, beta, c, invstd_arr, xhat, m, n); return;
+    gk_ln_fwd_v2_luncur<gk_r, float>(a, gamma, beta, c, invstd_arr, xhat, m, n, gk_norma_rms); return;
 #endif
-    gk_layernorm_forward_din<<<gk_grid1d(m, 64), 64>>>(a, gamma, beta, c, invstd_arr, xhat, m, n, 1e-5f);
+    gk_layernorm_forward_din<<<gk_grid1d(m, 64), 64>>>(a, gamma, beta, c, invstd_arr, xhat, m, n, 1e-5f, gk_norma_rms);
 }
 // Backward layer_norm, versi OUTPUT (da) double -- dgamma/dbeta gak berubah
 // (masih float, sisi parameter, udah terbukti sehat dari diagnosa sebelumnya).
 __global__ void gk_layernorm_backward_da_dout(const float* dc, const float* gamma, const float* xhat,
-                                               const float* invstd_arr, gk_r* da, int m, int n) {
+                                               const float* invstd_arr, gk_r* da, int m, int n, int rms) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= m) return;
     double invstd = static_cast<double>(invstd_arr[i]);
@@ -900,6 +907,7 @@ __global__ void gk_layernorm_backward_da_dout(const float* dc, const float* gamm
         sum_dxhat += dxh;
         sum_dxhat_xhat += dxh * static_cast<double>(xhat[i * n + j]);
     }
+    if (rms) sum_dxhat = 0.0;
     for (int j = 0; j < n; ++j) {
         double dxh = static_cast<double>(dc[i * n + j]) * static_cast<double>(gamma[j]);
         da[i * n + j] = static_cast<gk_r>(da[i * n + j] + (invstd / n) * (n * dxh - sum_dxhat - static_cast<double>(xhat[i * n + j]) * sum_dxhat_xhat));
@@ -909,10 +917,10 @@ inline void gpu_layernorm_backward_dout(const float* dc, const float* gamma, con
                                          const float* invstd_arr, gk_r* da, float* dgamma, float* dbeta,
                                          int m, int n) { GK_JAM("lain: layernorm_backward_dout");
 #ifdef GK_LN_V2
-    gk_ln_bwd_v2_luncur<float>(dc, gamma, xhat, invstd_arr, da, dgamma, dbeta, m, n); return;
+    gk_ln_bwd_v2_luncur<float>(dc, gamma, xhat, invstd_arr, da, dgamma, dbeta, m, n, gk_norma_rms); return;
 #endif
-    gk_layernorm_backward_gamma_beta<<<gk_grid1d(n, 64), 64>>>(dc, xhat, dgamma, dbeta, m, n);
-    gk_layernorm_backward_da_dout<<<gk_grid1d(m, 64), 64>>>(dc, gamma, xhat, invstd_arr, da, m, n);
+    gk_layernorm_backward_gamma_beta<<<gk_grid1d(n, 64), 64>>>(dc, xhat, dgamma, dbeta, m, n, gk_norma_rms);
+    gk_layernorm_backward_da_dout<<<gk_grid1d(m, 64), 64>>>(dc, gamma, xhat, invstd_arr, da, m, n, gk_norma_rms);
 }
 
 // tambah residual "campuran": c(double) = a(double) + b(float) -- dipakai
@@ -1013,12 +1021,14 @@ inline void gpu_matmul_wout_backward(const double* a, const double* b, const flo
 // satu-satunya layernorm yang langsung nyambung ke W_out double).
 __global__ void gk_layernorm_forward_dd(const gk_r* a, const float* gamma, const float* beta,
                                          gk_r* c, float* invstd_arr, float* xhat,
-                                         int m, int n, float eps) {
+                                         int m, int n, float eps, int rms) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= m) return;
     double mean = 0.0;
-    for (int j = 0; j < n; ++j) mean += a[i * n + j];
-    mean /= n;
+    if (!rms) {
+        for (int j = 0; j < n; ++j) mean += a[i * n + j];
+        mean /= n;
+    }
     double var = 0.0;
     for (int j = 0; j < n; ++j) { double d = a[i * n + j] - mean; var += d * d; }
     var /= n;
@@ -1027,11 +1037,12 @@ __global__ void gk_layernorm_forward_dd(const gk_r* a, const float* gamma, const
     for (int j = 0; j < n; ++j) {
         double xh = (a[i * n + j] - mean) * invstd;
         xhat[i * n + j] = static_cast<float>(xh);
-        c[i * n + j] = static_cast<gk_r>(static_cast<double>(gamma[j]) * xh + static_cast<double>(beta[j]));
+        c[i * n + j] = rms ? static_cast<gk_r>(static_cast<double>(gamma[j]) * xh)
+                           : static_cast<gk_r>(static_cast<double>(gamma[j]) * xh + static_cast<double>(beta[j]));
     }
 }
 __global__ void gk_layernorm_backward_gamma_beta_ddc(const gk_r* dc, const float* xhat,
-                                                       float* dgamma, float* dbeta, int m, int n) {
+                                                       float* dgamma, float* dbeta, int m, int n, int rms) {
     int j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= n) return;
     double dg = 0.0, db = 0.0;
@@ -1041,10 +1052,10 @@ __global__ void gk_layernorm_backward_gamma_beta_ddc(const gk_r* dc, const float
         db += d;
     }
     dgamma[j] += static_cast<float>(dg);
-    dbeta[j] += static_cast<float>(db);
+    if (!rms) dbeta[j] += static_cast<float>(db);
 }
 __global__ void gk_layernorm_backward_da_dd(const gk_r* dc, const float* gamma, const float* xhat,
-                                             const float* invstd_arr, gk_r* da, int m, int n) {
+                                             const float* invstd_arr, gk_r* da, int m, int n, int rms) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= m) return;
     double invstd = static_cast<double>(invstd_arr[i]);
@@ -1054,6 +1065,7 @@ __global__ void gk_layernorm_backward_da_dd(const gk_r* dc, const float* gamma, 
         sum_dxhat += dxh;
         sum_dxhat_xhat += dxh * static_cast<double>(xhat[i * n + j]);
     }
+    if (rms) sum_dxhat = 0.0;
     for (int j = 0; j < n; ++j) {
         double dxh = static_cast<double>(dc[i * n + j]) * static_cast<double>(gamma[j]);
         da[i * n + j] = static_cast<gk_r>(da[i * n + j] + (invstd / n) * (n * dxh - sum_dxhat - static_cast<double>(xhat[i * n + j]) * sum_dxhat_xhat));
@@ -1062,18 +1074,18 @@ __global__ void gk_layernorm_backward_da_dd(const gk_r* dc, const float* gamma, 
 inline void gpu_layernorm_forward_dd(const gk_r* a, const float* gamma, const float* beta,
                                       gk_r* c, float* invstd_arr, float* xhat, int m, int n) { GK_JAM("lain: layernorm_forward_dd");
 #ifdef GK_LN_V2
-    gk_ln_fwd_v2_luncur<gk_r, gk_r>(a, gamma, beta, c, invstd_arr, xhat, m, n); return;
+    gk_ln_fwd_v2_luncur<gk_r, gk_r>(a, gamma, beta, c, invstd_arr, xhat, m, n, gk_norma_rms); return;
 #endif
-    gk_layernorm_forward_dd<<<gk_grid1d(m, 64), 64>>>(a, gamma, beta, c, invstd_arr, xhat, m, n, 1e-5f);
+    gk_layernorm_forward_dd<<<gk_grid1d(m, 64), 64>>>(a, gamma, beta, c, invstd_arr, xhat, m, n, 1e-5f, gk_norma_rms);
 }
 inline void gpu_layernorm_backward_dd(const gk_r* dc, const float* gamma, const float* xhat,
                                        const float* invstd_arr, gk_r* da, float* dgamma, float* dbeta,
                                        int m, int n) { GK_JAM("lain: layernorm_backward_dd");
 #ifdef GK_LN_V2
-    gk_ln_bwd_v2_luncur<gk_r>(dc, gamma, xhat, invstd_arr, da, dgamma, dbeta, m, n); return;
+    gk_ln_bwd_v2_luncur<gk_r>(dc, gamma, xhat, invstd_arr, da, dgamma, dbeta, m, n, gk_norma_rms); return;
 #endif
-    gk_layernorm_backward_gamma_beta_ddc<<<gk_grid1d(n, 64), 64>>>(dc, xhat, dgamma, dbeta, m, n);
-    gk_layernorm_backward_da_dd<<<gk_grid1d(m, 64), 64>>>(dc, gamma, xhat, invstd_arr, da, m, n);
+    gk_layernorm_backward_gamma_beta_ddc<<<gk_grid1d(n, 64), 64>>>(dc, xhat, dgamma, dbeta, m, n, gk_norma_rms);
+    gk_layernorm_backward_da_dd<<<gk_grid1d(m, 64), 64>>>(dc, gamma, xhat, invstd_arr, da, m, n, gk_norma_rms);
 }
 
 // AdaGrad SEPENUHNYA double (param, grad, akumulasi) -- khusus W_out.

@@ -122,6 +122,10 @@ static bool muat(const std::string& path, Model<W>& m) {
         f.clear(); f.seekg(0, std::ios::beg);
     }
     f.read(reinterpret_cast<char*>(&m.cfg), sizeof(m.cfg));
+    if (m.cfg.n_head & PENANDA_RMS) {   // A2 (27 Des 2026): penanda RMSNorm di header
+        std::cerr << "Checkpoint " << path << " ber-RMSNorm (kandidat A2) -- belum didukung generate_ringan.\n";
+        return false;
+    }
     const ModelConfig& c = m.cfg;
     const size_t V = c.vocab_size, D = c.d_model, L = c.seq_len, F = c.d_ff, H = c.n_head, DH = D / H;
     // Cek ukuran berkas -- sama dengan muat_model (tanpa ini berkas beda arsitektur terbaca bergeser diam-diam).
@@ -142,6 +146,7 @@ static bool muat(const std::string& path, Model<W>& m) {
 static bool muat(const std::string& path, Model<Q8>& m) {
     std::vector<QTensor> t;
     if (!muat_alq_kuant(path, m.cfg, t)) { std::cerr << "mode q butuh berkas ALQUANT1 (kuantisasi_simpan.py)\n"; return false; }
+    if (m.cfg.n_head & PENANDA_RMS) { std::cerr << "berkas ber-RMSNorm (kandidat A2) -- belum didukung generate_ringan\n"; return false; }
     const int H = m.cfg.n_head; size_t i = 0;
     auto mat = [&](QMat& x) { if (i >= t.size() || !t[i].matriks) return false; x = std::move(t[i++].mat); return true; };
     auto vek = [&](std::vector<float>& x) { if (i >= t.size() || t[i].matriks) return false; x = std::move(t[i++].vek); return true; };

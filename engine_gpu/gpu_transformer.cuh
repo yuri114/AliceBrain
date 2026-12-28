@@ -1056,6 +1056,15 @@ inline float gpu_forward(GpuModel& m, const std::vector<int>& token_id, const st
 // MAUPUN benchmark (CPU model cuma dipakai sekali buat kasih nilai awal
 // yang valid, gak ikut training).
 inline void gpu_upload_model_from_cpu(GpuModel& gm, ModelTransformer& cpu) {
+    // A2 (27 Des 2026): jenis norma berlaku SE-PROSES (gk_norma_rms). Semua model dalam satu proses (mis. DPO: kebijakan +
+    // acuan) wajib berjenis sama; campuran dihentikan keras alih-alih diam-diam memakai norma yang salah.
+    {
+        static int jenis = -1;
+        if (jenis >= 0 && jenis != (int)cpu.rms) {
+            std::cerr << "!! model ber-norma campuran (LayerNorm + RMSNorm) dalam satu proses -- tidak didukung\n"; std::exit(1);
+        }
+        jenis = (int)cpu.rms; gk_norma_rms = cpu.rms;
+    }
     param_upload_d(gm.emb_karakter, cpu.emb_karakter->nilai);
     param_upload(gm.emb_posisi, cpu.emb_posisi->nilai);
     param_upload(gm.ln_akhir_g, cpu.ln_akhir_gamma->nilai);

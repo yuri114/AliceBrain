@@ -124,6 +124,11 @@ tapi rata-ratanya −0,0079, di bawah ambang 0,010. Dimensi yang lebih kecil sed
 cuma menebusnya. Temuan sampingan: memotong 4,7% data menaikkan val +0,018, jadi proksi 1 epoch sangat peka pada jumlah
 langkah dan perbandingan waktu setara memang wajib.
 
+Kandidat kedua, A2, mengganti LayerNorm dengan RMSNorm (tanpa rata-rata dan tanpa beta) di semua norma. Penandanya disimpan
+di header checkpoint tanpa mengubah format lama, dan pretraining memakainya lewat flag `norma=rms`. Jalur LayerNorm tetap
+identik bit dengan produksi. RMSNorm sudah dicek lawan turunan numerik, lawan autograd CPU, dan lawan FP64. Kecepatannya sama
+dengan LayerNorm (r = 1,000), karena norma hanya bagian kecil dari satu langkah. Jadi A2 murni diuji dari mutu belajarnya.
+
 Kemajuan langkah 2: kernel matmul baru sudah lolos uji ketepatan (galat ≤ 1,6e-6) dan memangkas waktu per langkah
 53 → 44 ms (1,21×). Profil sesudahnya: kepala keluaran 31% waktu, matmul blok ~57%, atensi ~10%, Adam ~12%.
 Penyimpanan float untuk bobot induk, state optimizer, embedding, dan aliran residual (sakelar `-DGK_SIMPAN_F32`) juga

@@ -15,7 +15,7 @@ using Jam = std::chrono::steady_clock;
 static double ms(Jam::time_point a, Jam::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); }
 
 int main(int argc, char** argv) {
-    if (argc < 4) { std::cerr << "pakai: bench_langkah.exe <d_model> <d_ff> <n_layer> [langkah] [batch] [n_head]\n"; return 1; }
+    if (argc < 4) { std::cerr << "pakai: bench_langkah.exe <d_model> <d_ff> <n_layer> [langkah] [batch] [n_head] [ln|rms]\n"; return 1; }
     const int D = std::stoi(argv[1]), F = std::stoi(argv[2]), L = std::stoi(argv[3]);
     const int N = argc >= 5 ? std::stoi(argv[4]) : 200, B = argc >= 6 ? std::stoi(argv[5]) : 16;
     const int H = argc >= 7 ? std::stoi(argv[6]) : 4, T = 64, V = 8000;
@@ -31,6 +31,7 @@ int main(int argc, char** argv) {
     vram("konteks CUDA");
     ModelConfig cfg{V, L, D, H, F, T};
     ModelTransformer cpu = buat_model(cfg, rng);
+    cpu.rms = argc >= 8 && std::string(argv[7]) == "rms";   // A2 (27 Des 2026): norma RMSNorm
     GpuModel m = buat_gpu_model(cfg, B);
     vram("model (emb, kepala, buffer)");
     for (int l = 0; l < L; ++l) m.blocks.push_back(buat_gpu_block(D, H, F, T, B));
@@ -85,7 +86,7 @@ int main(int argc, char** argv) {
     for (int i = 0; i < N; ++i) langkah(w);
     const double tot = w[0] + w[1] + w[2] + w[3];
     std::cout << std::fixed << std::setprecision(2)
-              << "bentuk d" << D << " ff" << F << " L" << L << " batch " << B << " | " << N << " langkah\n"
+              << "bentuk d" << D << " ff" << F << " L" << L << " batch " << B << (cpu.rms ? " RMSNorm" : "") << " | " << N << " langkah\n"
               << "  alur      : " << alur << " ms/langkah = " << (B * 1000.0 / alur) << " chunk/dtk\n"
               << "  rinci     : forward " << w[0] / N << " | backward " << w[1] / N << " | skala+clip " << w[2] / N
               << " | adam " << w[3] / N << " ms  (jumlah " << tot / N << ")\n"

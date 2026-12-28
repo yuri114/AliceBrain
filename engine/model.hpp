@@ -40,11 +40,18 @@ struct TransformerBlock {
 // yang dipakai di sisi masuk maupun keluar, bukan dua yang dipelajari terpisah.
 // Konsekuensi: `emb_karakter` menerima gradien dari DUA jalur (lookup embedding
 // + proyeksi keluaran), ditangani otomatis oleh autodiff lewat transpos().
+// PENANDA ARSITEKTUR (A2, 27 Des 2026): RMSNorm disimpan sebagai BIT TANDA (bit 31) cfg.n_head di HEADER checkpoint saja. Di
+// memori cfg.n_head selalu bersih; penandanya hidup di ModelTransformer::rms. Format lama (bit mati) = LayerNorm, tak berubah
+// sama sekali. Exe/skrip lama yang membaca berkas RMS melihat n_head NEGATIF -> nol head, ukuran berkas tak cocok -> DITOLAK
+// cepat (bukan salah baca diam-diam).
+constexpr int PENANDA_RMS = static_cast<int>(0x80000000u);
+
 struct ModelTransformer {
     TensorPtr emb_karakter, emb_posisi;
     std::vector<TransformerBlock> blocks;
     TensorPtr ln_akhir_gamma, ln_akhir_beta;
     TensorPtr b_out;
+    bool rms = false;   // A2: true = RMSNorm di semua norma (ln1, ln2, ln_akhir); beta disimpan tapi tak dipakai (tetap 0)
 };
 
 struct ModelConfig {
@@ -167,7 +174,9 @@ inline void simpan_model(const std::string& path, const ModelConfig& cfg, ModelT
     const std::string tmp = path + ".tmp";
     {
         std::ofstream f(tmp, std::ios::binary);
-        f.write(reinterpret_cast<const char*>(&cfg), sizeof(cfg));
+        ModelConfig kepala = cfg;
+        if (m.rms) kepala.n_head |= PENANDA_RMS;
+        f.write(reinterpret_cast<const char*>(&kepala), sizeof(kepala));
         for (auto& p : daftar_parameter(m)) simpan_tensor(f, p);
         f.flush();
         if (!f) { std::cerr << "!! gagal menulis " << tmp << " -- " << path << " TIDAK diubah\n"; return; }
@@ -242,7 +251,10 @@ inline bool muat_model_alq(const std::string& path, ModelConfig& cfg, ModelTrans
     AlqBaca r{b}; r.i = 8;
     cfg = r.ambil<ModelConfig>();
     if (!r.ok) return false;
+    const bool rms = (cfg.n_head & PENANDA_RMS) != 0;
+    cfg.n_head &= ~PENANDA_RMS;
     m = buat_model(cfg, rng);
+    m.rms = rms;
     for (auto& p : daftar_parameter(m)) {
         const int R = p->rows, C = p->cols;
         auto& w = p->nilai;
@@ -285,7 +297,10 @@ inline bool muat_model(const std::string& path, ModelConfig& cfg, ModelTransform
         f.clear(); f.seekg(0, std::ios::beg);
     }
     f.read(reinterpret_cast<char*>(&cfg), sizeof(cfg));
+    const bool rms = (cfg.n_head & PENANDA_RMS) != 0;   // A2: penanda RMSNorm di header (lihat PENANDA_RMS)
+    cfg.n_head &= ~PENANDA_RMS;
     m = buat_model(cfg, rng);  // alokasi ukuran benar, isinya nanti ditimpa muat_tensor
+    m.rms = rms;
 
     // Pemeriksaan ukuran file. Skema checkpoint itu cuma "cfg lalu nilai
     // parameter berurutan" -- tanpa cek ini, file dengan jumlah parameter
@@ -356,17 +371,17 @@ inline TensorPtr forward_batang(const std::vector<int>& input_idx, ModelTransfor
     TensorPtr X = gabung_baris(baris_embedding);
 
     for (auto& blok : m.blocks) {
-        auto X_norm1 = layer_norm_baris(X, blok.ln1_gamma, blok.ln1_beta);
+        auto X_norm1 = layer_norm_baris(X, blok.ln1_gamma, blok.ln1_beta, m.rms);
         auto attn_out = multi_head_attention(X_norm1, blok, d_head, mask);
         auto X2 = tambah(X, attn_out);
 
-        auto X2_norm = layer_norm_baris(X2, blok.ln2_gamma, blok.ln2_beta);
+        auto X2_norm = layer_norm_baris(X2, blok.ln2_gamma, blok.ln2_beta, m.rms);
         auto ff_hidden = relu_tensor(tambah(matmul(X2_norm, blok.W_ff1), blok.b_ff1));
         auto ff_out = tambah(matmul(ff_hidden, blok.W_ff2), blok.b_ff2);
         X = tambah(X2, ff_out);
     }
 
-    return layer_norm_baris(X, m.ln_akhir_gamma, m.ln_akhir_beta);
+    return layer_norm_baris(X, m.ln_akhir_gamma, m.ln_akhir_beta, m.rms);
 }
 
 inline TensorPtr forward_transformer(const std::vector<int>& input_idx, ModelTransformer& m,

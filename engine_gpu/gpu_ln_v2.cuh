@@ -14,6 +14,9 @@
 // GK_LN_F32 (25 Des 2026, CALON PAKET 3 -- MENGUBAH NUMERIK, wajib run validasi): hitungan per elemen & reduksi baris dalam FLOAT
 // (tipe gk_ln_t), bukan double. Alasan: di GA106 FP64 = 1/64 laju FP32 -> LayerNorm terikat aritmetika double (~1,5 ms/langkah).
 // Gamma/beta tetap parsial double (murah, deterministik).
+//
+// RMSNorm (A2, 27 Des 2026): argumen rms != 0 -> tanpa rata-rata (reduksi pertama DILEWATI), tanpa beta (keluaran g*xhat, dbeta
+// tak diisi), backward tanpa suku sum(dxhat). rms = 0 -> hitungan PERSIS seperti sebelumnya.
 #pragma once
 #ifdef GK_LN_V2
 #ifdef GK_LN_F32
@@ -32,13 +35,17 @@ __device__ __forceinline__ T gk_warp_jumlah_d(T v) {             // jumlah warp;
 // Forward: TIn = tipe masukan (jalur residual gk_r), TOut = tipe keluaran c (float utk blok, gk_r utk ln_akhir).
 template <typename TIn, typename TOut>
 __global__ void gk_ln_fwd_v2(const TIn* __restrict__ a, const float* __restrict__ gamma, const float* __restrict__ beta,
-                             TOut* __restrict__ c, float* __restrict__ invstd_arr, float* __restrict__ xhat, int m, int n, float eps) {
+                             TOut* __restrict__ c, float* __restrict__ invstd_arr, float* __restrict__ xhat, int m, int n, float eps,
+                             int rms) {
     const int w = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
     if (w >= m) return;                                   // seragam per warp (blockDim kelipatan 32)
     const TIn* x = a + (size_t)w * n;
-    gk_ln_t s = 0.0;
-    for (int j = lane; j < n; j += 32) s += static_cast<gk_ln_t>(x[j]);
-    const gk_ln_t mean = gk_warp_jumlah_d(s) / n;
+    gk_ln_t mean = 0.0;
+    if (!rms) {                                           // rms seragam di seluruh grid -> shuffle aman
+        gk_ln_t s = 0.0;
+        for (int j = lane; j < n; j += 32) s += static_cast<gk_ln_t>(x[j]);
+        mean = gk_warp_jumlah_d(s) / n;
+    }
     gk_ln_t v = 0.0;
     for (int j = lane; j < n; j += 32) { const gk_ln_t d = static_cast<gk_ln_t>(x[j]) - mean; v += d * d; }
     const gk_ln_t var = gk_warp_jumlah_d(v) / n;
@@ -49,14 +56,15 @@ __global__ void gk_ln_fwd_v2(const TIn* __restrict__ a, const float* __restrict_
     for (int j = lane; j < n; j += 32) {
         const gk_ln_t xh = (static_cast<gk_ln_t>(x[j]) - mean) * invstd;
         xh_baris[j] = static_cast<float>(xh);
-        c_baris[j] = static_cast<TOut>(static_cast<gk_ln_t>(gamma[j]) * xh + static_cast<gk_ln_t>(beta[j]));
+        c_baris[j] = rms ? static_cast<TOut>(static_cast<gk_ln_t>(gamma[j]) * xh)
+                         : static_cast<TOut>(static_cast<gk_ln_t>(gamma[j]) * xh + static_cast<gk_ln_t>(beta[j]));
     }
 }
 
 // Backward ke masukan: da (gk_r, jalur residual) += ... ; TDc = tipe gradien keluaran (float blok / gk_r ln_akhir).
 template <typename TDc>
 __global__ void gk_ln_bwd_da_v2(const TDc* __restrict__ dc, const float* __restrict__ gamma, const float* __restrict__ xhat,
-                                const float* __restrict__ invstd_arr, gk_r* __restrict__ da, int m, int n) {
+                                const float* __restrict__ invstd_arr, gk_r* __restrict__ da, int m, int n, int rms) {
     const int w = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
     if (w >= m) return;
     const TDc* d = dc + (size_t)w * n;
@@ -66,7 +74,7 @@ __global__ void gk_ln_bwd_da_v2(const TDc* __restrict__ dc, const float* __restr
         const gk_ln_t dxh = static_cast<gk_ln_t>(d[j]) * static_cast<gk_ln_t>(gamma[j]);
         s1 += dxh; s2 += dxh * static_cast<gk_ln_t>(xh[j]);
     }
-    const gk_ln_t sum_dxhat = gk_warp_jumlah_d(s1), sum_dxhat_xhat = gk_warp_jumlah_d(s2);
+    const gk_ln_t sum_dxhat = rms ? gk_ln_t(0) : gk_warp_jumlah_d(s1), sum_dxhat_xhat = gk_warp_jumlah_d(s2);
     const gk_ln_t invstd = static_cast<gk_ln_t>(invstd_arr[w]);
     gk_r* out = da + (size_t)w * n;
     for (int j = lane; j < n; j += 32) {
@@ -99,13 +107,13 @@ __global__ void gk_ln_gb_parsial_v2(const TDc* __restrict__ dc, const float* __r
         parsial[((size_t)s * 2 + 1) * n + j] = b;
     }
 }
-__global__ void gk_ln_gb_akhir_v2(const double* __restrict__ parsial, float* dgamma, float* dbeta, int n) {
+__global__ void gk_ln_gb_akhir_v2(const double* __restrict__ parsial, float* dgamma, float* dbeta, int n, int rms) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= n) return;
     double g = 0.0, b = 0.0;
     for (int s = 0; s < GK_LN_GB_S; ++s) { g += parsial[((size_t)s * 2) * n + j]; b += parsial[((size_t)s * 2 + 1) * n + j]; }
     dgamma[j] += static_cast<float>(g);
-    dbeta[j] += static_cast<float>(b);
+    if (!rms) dbeta[j] += static_cast<float>(b);
 }
 inline double* gk_ln_ruang(int n) {     // ruang parsial gamma/beta (tumbuh sesuai kebutuhan, tak pernah dibebaskan)
     static double* p = nullptr; static size_t kap = 0;
@@ -115,15 +123,16 @@ inline double* gk_ln_ruang(int n) {     // ruang parsial gamma/beta (tumbuh sesu
 }
 
 template <typename TIn, typename TOut>
-inline void gk_ln_fwd_v2_luncur(const TIn* a, const float* gamma, const float* beta, TOut* c, float* invstd, float* xhat, int m, int n) {
-    gk_ln_fwd_v2<TIn, TOut><<<(m + 7) / 8, 256>>>(a, gamma, beta, c, invstd, xhat, m, n, 1e-5f);    // 8 baris (warp) per blok
+inline void gk_ln_fwd_v2_luncur(const TIn* a, const float* gamma, const float* beta, TOut* c, float* invstd, float* xhat, int m, int n,
+                                int rms) {
+    gk_ln_fwd_v2<TIn, TOut><<<(m + 7) / 8, 256>>>(a, gamma, beta, c, invstd, xhat, m, n, 1e-5f, rms);    // 8 baris (warp) per blok
 }
 template <typename TDc>
 inline void gk_ln_bwd_v2_luncur(const TDc* dc, const float* gamma, const float* xhat, const float* invstd, gk_r* da,
-                                float* dgamma, float* dbeta, int m, int n) {
+                                float* dgamma, float* dbeta, int m, int n, int rms) {
     double* ruang = gk_ln_ruang(n);
     gk_ln_gb_parsial_v2<TDc><<<dim3((n + 31) / 32, GK_LN_GB_S), dim3(32, 8)>>>(dc, xhat, ruang, m, n);
-    gk_ln_gb_akhir_v2<<<(n + 255) / 256, 256>>>(ruang, dgamma, dbeta, n);
-    gk_ln_bwd_da_v2<TDc><<<(m + 7) / 8, 256>>>(dc, gamma, xhat, invstd, da, m, n);
+    gk_ln_gb_akhir_v2<<<(n + 255) / 256, 256>>>(ruang, dgamma, dbeta, n, rms);
+    gk_ln_bwd_da_v2<TDc><<<(m + 7) / 8, 256>>>(dc, gamma, xhat, invstd, da, m, n, rms);
 }
 #endif

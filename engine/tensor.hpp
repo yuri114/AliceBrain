@@ -271,7 +271,9 @@ inline TensorPtr gabung_kolom(const std::vector<TensorPtr>& daftar) {
 // adanya buat sekarang karena biaya layer_norm (O(m*n)) jauh lebih kecil dari
 // matmul (O(m*k*n)), bukan penyumbang biaya dominan -- revisit kalau terbukti
 // jadi bottleneck nyata setelah N_LAYER/corpus asli diukur. ===
-inline TensorPtr layer_norm_baris(const TensorPtr& a, const TensorPtr& gamma, const TensorPtr& beta) {
+// rms=true (A2, 27 Des 2026): RMSNorm -- tanpa pengurangan rata-rata dan tanpa beta (beta tetap ada di checkpoint, bernilai 0,
+// gradiennya tidak diisi). xhat = x / sqrt(mean(x^2) + eps); dx = invstd/n * (n*dxhat - xhat*sum(dxhat*xhat)).
+inline TensorPtr layer_norm_baris(const TensorPtr& a, const TensorPtr& gamma, const TensorPtr& beta, bool rms = false) {
     const double eps = 1e-5;
     int m = a->rows, n = a->cols;
     bool besar = (static_cast<long long>(m) * n >= AMBANG_OMP_FLOP);
@@ -281,8 +283,10 @@ inline TensorPtr layer_norm_baris(const TensorPtr& a, const TensorPtr& gamma, co
     #pragma omp parallel for if(besar)
     for (int i = 0; i < m; ++i) {
         double mean = 0.0;
-        for (int j = 0; j < n; ++j) mean += a->nilai[i * n + j];
-        mean /= n;
+        if (!rms) {
+            for (int j = 0; j < n; ++j) mean += a->nilai[i * n + j];
+            mean /= n;
+        }
         double var = 0.0;
         for (int j = 0; j < n; ++j) {
             double d = a->nilai[i * n + j] - mean;
@@ -294,13 +298,13 @@ inline TensorPtr layer_norm_baris(const TensorPtr& a, const TensorPtr& gamma, co
         for (int j = 0; j < n; ++j) {
             double xh = (a->nilai[i * n + j] - mean) * invstd;
             xhat[i * n + j] = xh;
-            hasil[i * n + j] = gamma->nilai[j] * xh + beta->nilai[j];
+            hasil[i * n + j] = rms ? gamma->nilai[j] * xh : gamma->nilai[j] * xh + beta->nilai[j];
         }
     }
     auto out = buat_tensor(m, n, std::move(hasil));
     out->induk = {a, gamma, beta};
     Tensor* out_raw = out.get();
-    out->backward_lokal = [a, gamma, beta, out_raw, m, n, invstd_arr = std::move(invstd_arr), xhat = std::move(xhat), besar]() {
+    out->backward_lokal = [a, gamma, beta, out_raw, m, n, invstd_arr = std::move(invstd_arr), xhat = std::move(xhat), besar, rms]() {
         #pragma omp parallel for if(besar)
         for (int j = 0; j < n; ++j) {
             double dgamma = 0.0, dbeta = 0.0;
@@ -309,7 +313,7 @@ inline TensorPtr layer_norm_baris(const TensorPtr& a, const TensorPtr& gamma, co
                 dbeta += out_raw->grad[i * n + j];
             }
             gamma->grad[j] += dgamma;
-            beta->grad[j] += dbeta;
+            if (!rms) beta->grad[j] += dbeta;
         }
         #pragma omp parallel for if(besar)
         for (int i = 0; i < m; ++i) {
@@ -321,6 +325,7 @@ inline TensorPtr layer_norm_baris(const TensorPtr& a, const TensorPtr& gamma, co
                 sum_dxhat += dxhat[j];
                 sum_dxhat_xhat += dxhat[j] * xhat[i * n + j];
             }
+            if (rms) sum_dxhat = 0.0;
             for (int j = 0; j < n; ++j) {
                 a->grad[i * n + j] +=
                     (invstd / n) * (n * dxhat[j] - sum_dxhat - xhat[i * n + j] * sum_dxhat_xhat);

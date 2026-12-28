@@ -58,6 +58,8 @@ def tata_letak(cfg):
 def baca_ckpt(p):
     b = open(p, "rb").read()
     cfg = tuple(int(x) for x in np.frombuffer(b[:24], "<i4"))
+    if cfg[3] < 0:   # A2 (27 Des 2026): bit tanda n_head = penanda RMSNorm (engine/model.hpp PENANDA_RMS)
+        raise SystemExit("checkpoint RMSNorm (A2) belum didukung kuantisasi -- dukungan ditambahkan bila A2 diadopsi")
     w = np.frombuffer(b[24:], "<f8")
     lay, out, i = tata_letak(cfg), [], 0
     for kel, nama, sh, ax in lay:

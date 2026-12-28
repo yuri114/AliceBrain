@@ -121,7 +121,12 @@ Arti argumen (urut):
 | 19 | `4` | kedalaman awal; samakan dengan argumen 14 agar langsung melatih semua layer |
 | 20 | `-` | offset chunk: `-` tetap, `offset_acak` acak per epoch |
 | 21 | `16` | batch (chunk per langkah, 1–256) |
-| 22+ | | flag opsional: `init_fanin`, `clip=<x>`, `fraksi=<f>` (pakai f bagian data training, diambil rata dari seluruh korpus supaya campuran sumbernya tetap; validasi tidak terpengaruh) |
+| 22+ | | flag opsional: `init_fanin`, `clip=<x>`, `fraksi=<f>` (pakai f bagian data training, diambil rata dari seluruh korpus supaya campuran sumbernya tetap; validasi tidak terpengaruh), `norma=rms` (eksperimen: RMSNorm alih-alih LayerNorm, lihat catatan di bawah) |
+
+**Catatan `norma=rms` (eksperimen A2).** Model baru dibuat dengan RMSNorm, dan penandanya ikut tersimpan di header checkpoint.
+Melanjutkan training wajib memakai flag yang sama dengan checkpoint-nya. Program pretraining, SFT, DPO dan skor bisa memuat
+checkpoint RMSNorm. `generate_ringan` dan skrip kuantisasi untuk sementara menolaknya dengan pesan jelas. Exe lama (sebelum
+27 Des 2026) juga menolaknya, bukan salah membaca.
 
 Jumlah head selalu 4, jadi d_model harus habis dibagi 4.
 
@@ -246,6 +251,7 @@ Heuristik bawaan sudah membaca jumlah SM GPU saat jalan, tapi tabel hasil ukur l
 5. **Pastikan memang lebih cepat:**
    ```bash
    ./bench_langkah.exe 356 1424 4 300 16      # bandingkan build dengan TABEL=1 lawan tanpa tabel, bergantian
+   # argumen opsional ke-6 = n_head, ke-7 = rms untuk mengukur model ber-RMSNorm
    ```
 
 Tabel menyimpan nama GPU dan jumlah SM tempat ia diukur. Bila dijalankan di GPU lain, program mencetak peringatan, lalu

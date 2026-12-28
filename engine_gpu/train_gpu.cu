@@ -665,15 +665,22 @@ int main(int argc, char** argv) {
     //                 berlaku untuk model BARU (resume memuat bobot dari checkpoint).
     //   clip=<x>    : ambang norma gradien (bawaan 200).
     //   fraksi=<f>  : (26 Des 2026) pakai f bagian data training, diambil rata per blok 1 Mi token (lihat pemuatan data).
+    //   norma=rms   : (27 Des 2026, kandidat A2) RMSNorm di semua norma (ln1, ln2, ln_akhir) alih-alih LayerNorm. Model BARU
+    //                 dibuat ber-RMSNorm; penandanya ikut tersimpan di checkpoint (engine/model.hpp PENANDA_RMS). Resume wajib
+    //                 memakai flag yang SAMA dengan checkpoint-nya (dicek). Tanpa flag = LayerNorm, persis seperti sebelumnya.
+    bool NORMA_RMS = false;
     for (int a = 22; a < argc; ++a) {
         const std::string f = argv[a];
         if (f == "init_fanin") INIT_FANIN = true;
         else if (f.rfind("clip=", 0) == 0) g_ambang_clip = std::stod(f.substr(5));
         else if (f.rfind("fraksi=", 0) == 0) {}   // sudah dipakai saat memuat data (lihat FLAG fraksi=<f> di atas)
-        else { std::cerr << "flag tak dikenal: " << f << " (init_fanin | clip=<x> | fraksi=<f>)\n"; return 1; }
+        else if (f == "norma=rms") NORMA_RMS = true;
+        else if (f == "norma=ln") NORMA_RMS = false;
+        else { std::cerr << "flag tak dikenal: " << f << " (init_fanin | clip=<x> | fraksi=<f> | norma=rms|ln)\n"; return 1; }
     }
     std::cout << "Init: " << (INIT_FANIN ? "BERSKALA FAN-IN" : "tetap +/-0,1 (bawaan)") << " | ambang clip " << g_ambang_clip
-              << " | offset " << (OFFSET_ACAK ? "ACAK per epoch" : "tetap") << "\n";
+              << " | offset " << (OFFSET_ACAK ? "ACAK per epoch" : "tetap") << " | norma " << (NORMA_RMS ? "RMSNorm" : "LayerNorm")
+              << "\n";
     if (KEDALAMAN_AWAL < 1 || KEDALAMAN_AWAL > MAX_ROUND) {
         std::cerr << "kedalaman awal (argumen ke-20) harus antara 1 dan n_layer ("
                    << MAX_ROUND << "), diberi " << KEDALAMAN_AWAL << ".";
@@ -709,11 +716,17 @@ int main(int argc, char** argv) {
                       << D_MODEL << " d_ff=" << D_FF << " seq_len=" << SEQ_LEN << " n_head=" << N_HEAD << " -- gak cocok.\n";
             return 1;
         }
+        if (model_cpu.rms != NORMA_RMS) {
+            std::cerr << "Checkpoint " << path_resume << " ber-norma " << (model_cpu.rms ? "RMSNorm" : "LayerNorm")
+                      << ", tapi flag meminta " << (NORMA_RMS ? "RMSNorm (norma=rms)" : "LayerNorm (tanpa norma=rms)") << " -- gak cocok.\n";
+            return 1;
+        }
         ronde_mulai = cfg.n_layer;
         std::cout << "Lanjutin dari checkpoint: " << path_resume << " (ronde " << ronde_mulai << ")\n";
     } else {
         std::cout << "Gak ada checkpoint, mulai model baru dari ronde " << KEDALAMAN_AWAL << " (kedalaman awal " << KEDALAMAN_AWAL << " block).\n";
         model_cpu = buat_model(cfg, rng);
+        model_cpu.rms = NORMA_RMS;
     }
 
     GpuModel model_gpu = buat_gpu_model(cfg, BATCH_PARALEL);
