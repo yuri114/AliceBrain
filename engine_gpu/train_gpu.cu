@@ -668,7 +668,10 @@ int main(int argc, char** argv) {
     //   norma=rms   : (27 Des 2026, kandidat A2) RMSNorm di semua norma (ln1, ln2, ln_akhir) alih-alih LayerNorm. Model BARU
     //                 dibuat ber-RMSNorm; penandanya ikut tersimpan di checkpoint (engine/model.hpp PENANDA_RMS). Resume wajib
     //                 memakai flag yang SAMA dengan checkpoint-nya (dicek). Tanpa flag = LayerNorm, persis seperti sebelumnya.
-    bool NORMA_RMS = false;
+    //   ffn=swiglu  : (30 Des 2026, kandidat A3) FFN SwiGLU, silu(x W_g) * (x W_u) lalu W_ff2, alih-alih ReLU. Argumen d_ff
+    //                 (ke-11) = lebar F PER CABANG; W_ff1 jadi [d x 2F]. Param setara ReLU ff1424 di d356 = F 948. Penanda
+    //                 ikut checkpoint (engine/model.hpp PENANDA_SWIGLU); resume wajib flag yang SAMA (dicek). Tanpa flag = ReLU.
+    bool NORMA_RMS = false, FFN_SWIGLU = false;
     for (int a = 22; a < argc; ++a) {
         const std::string f = argv[a];
         if (f == "init_fanin") INIT_FANIN = true;
@@ -676,11 +679,13 @@ int main(int argc, char** argv) {
         else if (f.rfind("fraksi=", 0) == 0) {}   // sudah dipakai saat memuat data (lihat FLAG fraksi=<f> di atas)
         else if (f == "norma=rms") NORMA_RMS = true;
         else if (f == "norma=ln") NORMA_RMS = false;
-        else { std::cerr << "flag tak dikenal: " << f << " (init_fanin | clip=<x> | fraksi=<f> | norma=rms|ln)\n"; return 1; }
+        else if (f == "ffn=swiglu") FFN_SWIGLU = true;
+        else if (f == "ffn=relu") FFN_SWIGLU = false;
+        else { std::cerr << "flag tak dikenal: " << f << " (init_fanin | clip=<x> | fraksi=<f> | norma=rms|ln | ffn=swiglu|relu)\n"; return 1; }
     }
     std::cout << "Init: " << (INIT_FANIN ? "BERSKALA FAN-IN" : "tetap +/-0,1 (bawaan)") << " | ambang clip " << g_ambang_clip
               << " | offset " << (OFFSET_ACAK ? "ACAK per epoch" : "tetap") << " | norma " << (NORMA_RMS ? "RMSNorm" : "LayerNorm")
-              << "\n";
+              << " | ffn " << (FFN_SWIGLU ? "SwiGLU" : "ReLU") << "\n";
     if (KEDALAMAN_AWAL < 1 || KEDALAMAN_AWAL > MAX_ROUND) {
         std::cerr << "kedalaman awal (argumen ke-20) harus antara 1 dan n_layer ("
                    << MAX_ROUND << "), diberi " << KEDALAMAN_AWAL << ".";
@@ -721,13 +726,19 @@ int main(int argc, char** argv) {
                       << ", tapi flag meminta " << (NORMA_RMS ? "RMSNorm (norma=rms)" : "LayerNorm (tanpa norma=rms)") << " -- gak cocok.\n";
             return 1;
         }
+        if (model_cpu.swiglu != FFN_SWIGLU) {
+            std::cerr << "Checkpoint " << path_resume << " ber-FFN " << (model_cpu.swiglu ? "SwiGLU" : "ReLU")
+                      << ", tapi flag meminta " << (FFN_SWIGLU ? "SwiGLU (ffn=swiglu)" : "ReLU (tanpa ffn=swiglu)") << " -- gak cocok.\n";
+            return 1;
+        }
         ronde_mulai = cfg.n_layer;
         std::cout << "Lanjutin dari checkpoint: " << path_resume << " (ronde " << ronde_mulai << ")\n";
     } else {
         std::cout << "Gak ada checkpoint, mulai model baru dari ronde " << KEDALAMAN_AWAL << " (kedalaman awal " << KEDALAMAN_AWAL << " block).\n";
-        model_cpu = buat_model(cfg, rng);
+        model_cpu = buat_model(cfg, rng, FFN_SWIGLU);
         model_cpu.rms = NORMA_RMS;
     }
+    gk_ffn_swiglu = model_cpu.swiglu;   // A3: WAJIB sebelum buat_gpu_block
 
     GpuModel model_gpu = buat_gpu_model(cfg, BATCH_PARALEL);
     for (size_t l = 0; l < model_cpu.blocks.size(); ++l)
@@ -1016,7 +1027,7 @@ int main(int argc, char** argv) {
             // Tumbuh: block baru + readout direinit. Init nilainya dibikin di sisi
             // CPU pakai rng yang sama persis kayak train.cpp (biar titik awalnya
             // sebanding), lalu di-upload ke GPU.
-            model_cpu.blocks.push_back(buat_block(cfg, rng));
+            model_cpu.blocks.push_back(buat_block(cfg, rng, model_cpu.swiglu));
             // Weight tying: readout yang direinit CUMA ln_akhir + b_out.
             // `emb_karakter` (merangkap proyeksi keluaran) SENGAJA dipertahankan.
             model_cpu.ln_akhir_gamma = buat_tensor(1, D_MODEL, std::vector<double>(D_MODEL, 1.0));

@@ -207,6 +207,33 @@ inline TensorPtr relu_tensor(const TensorPtr& a) {
     return out;
 }
 
+// SwiGLU (A3, 30 Des 2026; Shazeer 2020): a = [baris x 2F], kolom 0..F-1 = gerbang g, F..2F-1 = naik u.
+// keluaran [baris x F] = silu(g) * u, silu(g) = g * sigmoid(g).
+// Turunan: du = dh * silu(g);  dg = dh * u * s * (1 + g * (1 - s)),  s = sigmoid(g).
+inline TensorPtr swiglu_tensor(const TensorPtr& a) {
+    const int R = a->rows, F = a->cols / 2;
+    std::vector<double> hasil(static_cast<size_t>(R) * F);
+    for (int r = 0; r < R; ++r)
+        for (int j = 0; j < F; ++j) {
+            const double g = a->nilai[(size_t)r * 2 * F + j], u = a->nilai[(size_t)r * 2 * F + F + j];
+            hasil[(size_t)r * F + j] = g / (1.0 + std::exp(-g)) * u;
+        }
+    auto out = buat_tensor(R, F, std::move(hasil));
+    out->induk = {a};
+    Tensor* out_raw = out.get();
+    out->backward_lokal = [a, out_raw, R, F]() {
+        for (int r = 0; r < R; ++r)
+            for (int j = 0; j < F; ++j) {
+                const size_t ig = (size_t)r * 2 * F + j, iu = ig + F;
+                const double g = a->nilai[ig], u = a->nilai[iu], dh = out_raw->grad[(size_t)r * F + j];
+                const double s = 1.0 / (1.0 + std::exp(-g));
+                a->grad[iu] += dh * g * s;
+                a->grad[ig] += dh * u * s * (1.0 + g * (1.0 - s));
+            }
+    };
+    return out;
+}
+
 inline TensorPtr ambil_baris(const TensorPtr& tabel, int idx) {
     int n = tabel->cols;
     std::vector<double> hasil(tabel->nilai.begin() + static_cast<size_t>(idx) * n,

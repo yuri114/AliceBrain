@@ -329,6 +329,45 @@ inline void gpu_relu_backward(const float* dc, const float* a, float* da, int to
 }
 
 // ============================================================================
+// SwiGLU (A3, 30 Des 2026) -- pasangan swiglu_tensor (engine/tensor.hpp). pre [m x 2F]: kolom 0..F-1 gerbang g, F..2F-1 naik u;
+// h [m x F] = silu(g) * u. Bendera proses gk_ffn_swiglu WAJIB diisi pemanggil SEBELUM buat_gpu_block (bentuk buffer & parameter
+// FFN bergantung padanya); upload_block_from_cpu memeriksa bentuknya cocok dgn model CPU.
+// ============================================================================
+inline bool gk_ffn_swiglu = false;
+__global__ void gk_swiglu_forward(const float* pre, float* h, int m, int F) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < m * F) {
+        const int r = idx / F, j = idx - r * F;
+        const float g = pre[(size_t)r * 2 * F + j], u = pre[(size_t)r * 2 * F + F + j];
+        h[idx] = g / (1.0f + expf(-g)) * u;
+    }
+}
+// dpre ditulis (bukan diakumulasi bila db != nullptr: jalur FFN v2, pola gk_ffn_relu_bias_mundur_v2) / diakumulasi (db == nullptr:
+// jalur lama, bias-mundur lewat gpu_add_backward sesudahnya). db: bias b_ff1 [2F], atomicAdd.
+__global__ void gk_swiglu_backward(const float* dh, const float* pre, float* dpre, float* db, int m, int F) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < m * F) {
+        const int r = idx / F, j = idx - r * F;
+        const size_t ig = (size_t)r * 2 * F + j, iu = ig + F;
+        const float g = pre[ig], u = pre[iu], d = dh[idx];
+        const float s = 1.0f / (1.0f + expf(-g));
+        const float du = d * (g * s), dg = d * u * s * (1.0f + g * (1.0f - s));
+        if (db) {
+            dpre[ig] = 0.0f + dg; dpre[iu] = 0.0f + du;
+            atomicAdd(&db[j], dg); atomicAdd(&db[F + j], du);
+        } else {
+            dpre[ig] += dg; dpre[iu] += du;
+        }
+    }
+}
+inline void gpu_swiglu_forward(const float* pre, float* h, int m, int F) { GK_JAM("lain: swiglu_forward");
+    gk_swiglu_forward<<<gk_grid1d(m * F, 256), 256>>>(pre, h, m, F);
+}
+inline void gpu_swiglu_backward(const float* dh, const float* pre, float* dpre, float* db, int m, int F) { GK_JAM("lain: swiglu_backward");
+    gk_swiglu_backward<<<gk_grid1d(m * F, 256), 256>>>(dh, pre, dpre, db, m, F);
+}
+
+// ============================================================================
 // transpos
 // ============================================================================
 __global__ void gk_transpose_forward(const float* a, float* c, int m, int n) {

@@ -133,6 +133,12 @@ Hasil A2 (30 Des): **seri, tidak dipakai**. RMSNorm sedikit lebih buruk di kedua
 jauh di dalam derau. Stabilitas gradien juga sama dengan LayerNorm. Karena kecepatannya pun sama, RMSNorm tidak memberi
 untung apa pun di model ini. Kodenya tetap ada di balik flag `norma=rms`, tapi produksi tetap LayerNorm.
 
+Kandidat ketiga, A3, mengganti FFN ReLU dengan SwiGLU: `silu(x·W_gerbang) * (x·W_naik)`, lalu proyeksi keluar. Lebar per
+cabang dibuat 948 supaya jumlah parameternya setara ReLU ff1424 (−0,04%). Kedua cabang disimpan sebagai satu matriks, jadi
+daftar tensor checkpoint tidak berubah, dan penandanya ada di header. Pretraining memakainya lewat flag `ffn=swiglu`. Jalur
+ReLU tetap identik bit dengan produksi. SwiGLU sudah dicek lawan turunan numerik, lawan autograd CPU, dan lawan FP64.
+Kecepatannya hampir sama (r = 1,004) dengan tambahan VRAM 48 MiB, jadi A3 juga diuji murni dari mutu belajarnya.
+
 Kemajuan langkah 2: kernel matmul baru sudah lolos uji ketepatan (galat ≤ 1,6e-6) dan memangkas waktu per langkah
 53 → 44 ms (1,21×). Profil sesudahnya: kepala keluaran 31% waktu, matmul blok ~57%, atensi ~10%, Adam ~12%.
 Penyimpanan float untuk bobot induk, state optimizer, embedding, dan aliran residual (sakelar `-DGK_SIMPAN_F32`) juga

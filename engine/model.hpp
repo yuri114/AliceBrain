@@ -45,6 +45,11 @@ struct TransformerBlock {
 // sama sekali. Exe/skrip lama yang membaca berkas RMS melihat n_head NEGATIF -> nol head, ukuran berkas tak cocok -> DITOLAK
 // cepat (bukan salah baca diam-diam).
 constexpr int PENANDA_RMS = static_cast<int>(0x80000000u);
+// PENANDA ARSITEKTUR (A3, 30 Des 2026): FFN SwiGLU disimpan sebagai BIT TANDA cfg.d_ff di header (pola sama PENANDA_RMS). Di
+// memori cfg.d_ff = lebar F per cabang (bersih); penandanya hidup di ModelTransformer::swiglu. Bentuk SwiGLU: W_ff1 [d x 2F]
+// (kolom 0..F-1 gerbang, F..2F-1 naik), b_ff1 [1 x 2F], W_ff2 [F x d] -> DAFTAR tensor checkpoint tetap sama, hanya bentuknya.
+// Exe/skrip lama melihat d_ff NEGATIF -> alokasi gagal / ukuran tak cocok -> DITOLAK cepat.
+constexpr int PENANDA_SWIGLU = static_cast<int>(0x80000000u);
 
 struct ModelTransformer {
     TensorPtr emb_karakter, emb_posisi;
@@ -52,6 +57,7 @@ struct ModelTransformer {
     TensorPtr ln_akhir_gamma, ln_akhir_beta;
     TensorPtr b_out;
     bool rms = false;   // A2: true = RMSNorm di semua norma (ln1, ln2, ln_akhir); beta disimpan tapi tak dipakai (tetap 0)
+    bool swiglu = false;   // A3: true = FFN SwiGLU (lihat PENANDA_SWIGLU), false = ReLU
 };
 
 struct ModelConfig {
@@ -92,7 +98,7 @@ inline TensorPtr buat_param_bobot(int m, int n, std::mt19937& rng) {
                                 INIT_FANIN ? 1.0 / std::sqrt(static_cast<double>(m)) : 0.1);
 }
 
-inline TransformerBlock buat_block(const ModelConfig& cfg, std::mt19937& rng) {
+inline TransformerBlock buat_block(const ModelConfig& cfg, std::mt19937& rng, bool swiglu = false) {
     TransformerBlock blok;
     int d_head = cfg.d_model / cfg.n_head;
     for (int h = 0; h < cfg.n_head; ++h) {
@@ -105,18 +111,20 @@ inline TransformerBlock buat_block(const ModelConfig& cfg, std::mt19937& rng) {
     blok.ln1_beta = buat_tensor(1, cfg.d_model, std::vector<double>(cfg.d_model, 0.0));
     blok.ln2_gamma = buat_tensor(1, cfg.d_model, std::vector<double>(cfg.d_model, 1.0));
     blok.ln2_beta = buat_tensor(1, cfg.d_model, std::vector<double>(cfg.d_model, 0.0));
-    blok.W_ff1 = buat_param_bobot(cfg.d_model, cfg.d_ff, rng);
-    blok.b_ff1 = buat_tensor(1, cfg.d_ff, std::vector<double>(cfg.d_ff, 0.0));
+    const int lebar1 = swiglu ? 2 * cfg.d_ff : cfg.d_ff;   // A3: SwiGLU = gerbang|naik dalam satu matriks
+    blok.W_ff1 = buat_param_bobot(cfg.d_model, lebar1, rng);
+    blok.b_ff1 = buat_tensor(1, lebar1, std::vector<double>(lebar1, 0.0));
     blok.W_ff2 = buat_param_bobot(cfg.d_ff, cfg.d_model, rng);
     blok.b_ff2 = buat_tensor(1, cfg.d_model, std::vector<double>(cfg.d_model, 0.0));
     return blok;
 }
 
-inline ModelTransformer buat_model(const ModelConfig& cfg, std::mt19937& rng) {
+inline ModelTransformer buat_model(const ModelConfig& cfg, std::mt19937& rng, bool swiglu = false) {
     ModelTransformer m;
+    m.swiglu = swiglu;
     m.emb_karakter = buat_parameter_acak(cfg.vocab_size, cfg.d_model, rng);
     m.emb_posisi = buat_parameter_acak(cfg.seq_len, cfg.d_model, rng);
-    for (int l = 0; l < cfg.n_layer; ++l) m.blocks.push_back(buat_block(cfg, rng));
+    for (int l = 0; l < cfg.n_layer; ++l) m.blocks.push_back(buat_block(cfg, rng, swiglu));
     m.ln_akhir_gamma = buat_tensor(1, cfg.d_model, std::vector<double>(cfg.d_model, 1.0));
     m.ln_akhir_beta = buat_tensor(1, cfg.d_model, std::vector<double>(cfg.d_model, 0.0));
     m.b_out = buat_tensor(1, cfg.vocab_size, std::vector<double>(cfg.vocab_size, 0.0));
@@ -176,6 +184,7 @@ inline void simpan_model(const std::string& path, const ModelConfig& cfg, ModelT
         std::ofstream f(tmp, std::ios::binary);
         ModelConfig kepala = cfg;
         if (m.rms) kepala.n_head |= PENANDA_RMS;
+        if (m.swiglu) kepala.d_ff |= PENANDA_SWIGLU;
         f.write(reinterpret_cast<const char*>(&kepala), sizeof(kepala));
         for (auto& p : daftar_parameter(m)) simpan_tensor(f, p);
         f.flush();
@@ -253,7 +262,9 @@ inline bool muat_model_alq(const std::string& path, ModelConfig& cfg, ModelTrans
     if (!r.ok) return false;
     const bool rms = (cfg.n_head & PENANDA_RMS) != 0;
     cfg.n_head &= ~PENANDA_RMS;
-    m = buat_model(cfg, rng);
+    const bool swiglu = (cfg.d_ff & PENANDA_SWIGLU) != 0;
+    cfg.d_ff &= ~PENANDA_SWIGLU;
+    m = buat_model(cfg, rng, swiglu);
     m.rms = rms;
     for (auto& p : daftar_parameter(m)) {
         const int R = p->rows, C = p->cols;
@@ -299,7 +310,9 @@ inline bool muat_model(const std::string& path, ModelConfig& cfg, ModelTransform
     f.read(reinterpret_cast<char*>(&cfg), sizeof(cfg));
     const bool rms = (cfg.n_head & PENANDA_RMS) != 0;   // A2: penanda RMSNorm di header (lihat PENANDA_RMS)
     cfg.n_head &= ~PENANDA_RMS;
-    m = buat_model(cfg, rng);  // alokasi ukuran benar, isinya nanti ditimpa muat_tensor
+    const bool swiglu = (cfg.d_ff & PENANDA_SWIGLU) != 0;   // A3: penanda SwiGLU (lihat PENANDA_SWIGLU)
+    cfg.d_ff &= ~PENANDA_SWIGLU;
+    m = buat_model(cfg, rng, swiglu);  // alokasi ukuran benar, isinya nanti ditimpa muat_tensor
     m.rms = rms;
 
     // Pemeriksaan ukuran file. Skema checkpoint itu cuma "cfg lalu nilai
@@ -376,7 +389,8 @@ inline TensorPtr forward_batang(const std::vector<int>& input_idx, ModelTransfor
         auto X2 = tambah(X, attn_out);
 
         auto X2_norm = layer_norm_baris(X2, blok.ln2_gamma, blok.ln2_beta, m.rms);
-        auto ff_hidden = relu_tensor(tambah(matmul(X2_norm, blok.W_ff1), blok.b_ff1));
+        auto ff_pre = tambah(matmul(X2_norm, blok.W_ff1), blok.b_ff1);
+        auto ff_hidden = m.swiglu ? swiglu_tensor(ff_pre) : relu_tensor(ff_pre);
         auto ff_out = tambah(matmul(ff_hidden, blok.W_ff2), blok.b_ff2);
         X = tambah(X2, ff_out);
     }

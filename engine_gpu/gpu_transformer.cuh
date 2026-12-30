@@ -124,6 +124,8 @@ inline void dbuf_zero_grad(DBuf& b) { GK_JAM("lain: dbuf_zero_grad"); CUDA_CHECK
 // ============================================================================
 struct GpuBlock {
     int n_head, d_model, d_head, d_ff, panjang;
+    bool swiglu = false;   // A3: FFN SwiGLU (gk_ffn_swiglu saat dibuat); d_ff = lebar F per cabang, lebar1 = 2F
+    int lebar1 = 0;        // kolom keluaran W_ff1 = swiglu ? 2*d_ff : d_ff
     int batch = 1;   // kapasitas urutan paralel (29 Sep 2026); buffer dialokasi batch*panjang baris
     std::vector<GpuParam> Wq, Wk, Wv;
     // GABUNG Q/K/V (22 Des 2026): val & grad ke-3H matriks proyeksi BERSEBELAHAN, urutan z = jenis*H + h (Q0..,K0..,V0..),
@@ -154,6 +156,8 @@ inline GpuBlock buat_gpu_block(int d_model, int n_head, int d_ff, int panjang, i
     GpuBlock b;
     b.n_head = n_head; b.d_model = d_model; b.d_head = d_model / n_head; b.d_ff = d_ff; b.panjang = panjang;
     b.batch = batch;
+    b.swiglu = gk_ffn_swiglu; b.lebar1 = b.swiglu ? 2 * d_ff : d_ff;
+    const int L1 = b.lebar1;
     int d_head = b.d_head;
     const int R = batch * panjang;           // baris total
     {
@@ -170,7 +174,7 @@ inline GpuBlock buat_gpu_block(int d_model, int n_head, int d_ff, int panjang, i
     b.Wo = alloc_param(d_model * d_model);
     b.ln1_g = alloc_param(d_model); b.ln1_b = alloc_param(d_model);
     b.ln2_g = alloc_param(d_model); b.ln2_b = alloc_param(d_model);
-    b.Wff1 = alloc_param(d_model * d_ff); b.bff1 = alloc_param(d_ff);
+    b.Wff1 = alloc_param(d_model * L1); b.bff1 = alloc_param(L1);
     b.Wff2 = alloc_param(d_ff * d_model); b.bff2 = alloc_param(d_model);
 
     b.X_norm1 = alloc_buf(R * d_model);
@@ -211,11 +215,15 @@ inline GpuBlock buat_gpu_block(int d_model, int n_head, int d_ff, int panjang, i
     CUDA_CHECK(gk_tetap(&b.xhat2, sizeof(float) * R * d_model));
     b.X2_norm = alloc_buf(R * d_model);
 #ifdef GK_FFN_V2   // FFN di tempat (gpu_ffn_v2.cuh): tiga buffer d_ff jadi satu, dua buffer d_model jadi satu
-    b.ff_hidden = alloc_buf(R * d_ff); b.ff_lin1 = b.ff_hidden; b.ff_pre = b.ff_hidden;
+    if (b.swiglu) {   // A3: pra-aktivasi [R x 2F] (matmul -> +bias di tempat) terpisah dari keluaran SwiGLU [R x F]
+        b.ff_pre = alloc_buf(R * L1); b.ff_lin1 = b.ff_pre; b.ff_hidden = alloc_buf(R * d_ff);
+    } else {
+        b.ff_hidden = alloc_buf(R * d_ff); b.ff_lin1 = b.ff_hidden; b.ff_pre = b.ff_hidden;
+    }
     b.ff_lin2 = alloc_buf(R * d_model); b.ff_out = b.ff_lin2;
 #else
-    b.ff_lin1 = alloc_buf(R * d_ff);
-    b.ff_pre = alloc_buf(R * d_ff);
+    b.ff_lin1 = alloc_buf(R * L1);
+    b.ff_pre = alloc_buf(R * L1);
     b.ff_hidden = alloc_buf(R * d_ff);
     b.ff_lin2 = alloc_buf(R * d_model);
     b.ff_out = alloc_buf(R * d_model);
@@ -230,6 +238,13 @@ inline GpuBlock buat_gpu_block(int d_model, int n_head, int d_ff, int panjang, i
 // biar init GPU BYTE-SETARA (dalam presisi float) sama CPU, hindari isu
 // RNG lintas-implementasi kayak yang ketemu di verifikasi MSVC dulu.
 inline void upload_block_from_cpu(GpuBlock& blk, TransformerBlock& cpu) {
+    // A3 (30 Des 2026): bentuk FFN blok GPU (gk_ffn_swiglu saat buat_gpu_block) WAJIB sama dgn model CPU.
+    if ((size_t)blk.Wff1.size != cpu.W_ff1->nilai.size() || (size_t)blk.bff1.size != cpu.b_ff1->nilai.size()
+        || (size_t)blk.Wff2.size != cpu.W_ff2->nilai.size()) {
+        std::cerr << "!! bentuk FFN blok GPU (" << (blk.swiglu ? "SwiGLU" : "ReLU") << ") tak cocok dgn model CPU -- "
+                  << "isi gk_ffn_swiglu = model.swiglu SEBELUM buat_gpu_block (exe ini mungkin belum mendukung SwiGLU)\n";
+        std::exit(1);
+    }
     for (size_t h = 0; h < blk.Wq.size(); ++h) {
         param_upload(blk.Wq[h], cpu.W_q[h]->nilai);
         param_upload(blk.Wk[h], cpu.W_k[h]->nilai);
@@ -319,9 +334,11 @@ inline void forward_block(GpuBlock& blk, const gk_r* X_in, const float* mask, in
     gpu_add_mixed_forward(X_in, blk.attn_out.val, blk.X2.val, R * d_model);
 
     gpu_layernorm_forward_din(blk.X2.val, blk.ln2_g.val, blk.ln2_b.val, blk.X2_norm.val, blk.invstd2, blk.xhat2, R, d_model);
-    gpu_matmul_forward(blk.X2_norm.val, blk.Wff1.val, blk.ff_lin1.val, R, d_model, d_ff);
-    gpu_add_forward(blk.ff_lin1.val, blk.bff1.val, blk.ff_pre.val, R, d_ff, 1);
-    gpu_relu_forward(blk.ff_pre.val, blk.ff_hidden.val, R * d_ff);
+    const int L1 = blk.lebar1;
+    gpu_matmul_forward(blk.X2_norm.val, blk.Wff1.val, blk.ff_lin1.val, R, d_model, L1);
+    gpu_add_forward(blk.ff_lin1.val, blk.bff1.val, blk.ff_pre.val, R, L1, 1);
+    if (blk.swiglu) gpu_swiglu_forward(blk.ff_pre.val, blk.ff_hidden.val, R, d_ff);   // A3
+    else gpu_relu_forward(blk.ff_pre.val, blk.ff_hidden.val, R * d_ff);
     gpu_matmul_forward(blk.ff_hidden.val, blk.Wff2.val, blk.ff_lin2.val, R, d_ff, d_model);
     gpu_add_forward(blk.ff_lin2.val, blk.bff2.val, blk.ff_out.val, R, d_model, 1);
     gpu_add_mixed_forward(blk.X2.val, blk.ff_out.val, blk.X_out, R * d_model);
@@ -382,16 +399,19 @@ inline void backward_block(GpuBlock& blk, const gk_r* X_in, const gk_r* dXout_in
 #endif
     // ff_lin2 = matmul(ff_hidden, Wff2)
     gpu_matmul_backward(blk.ff_hidden.val, blk.Wff2.val, blk.ff_lin2.grad, blk.ff_hidden.grad, blk.Wff2.grad, R, d_ff, d_model);
-    // ff_hidden = relu(ff_pre)
+    // ff_hidden = relu(ff_pre)  |  A3: swiglu(ff_pre)
+    const int L1 = blk.lebar1;
 #ifdef GK_FFN_V2   // relu-mundur + bias-mundur di tempat; topeng dari ff_hidden
-    gpu_ffn_relu_bias_mundur_v2(blk.ff_hidden.grad, blk.ff_hidden.val, blk.bff1.grad, R, d_ff);
+    if (blk.swiglu) gpu_swiglu_backward(blk.ff_hidden.grad, blk.ff_pre.val, blk.ff_pre.grad, blk.bff1.grad, R, d_ff);
+    else gpu_ffn_relu_bias_mundur_v2(blk.ff_hidden.grad, blk.ff_hidden.val, blk.bff1.grad, R, d_ff);
 #else
-    gpu_relu_backward(blk.ff_hidden.grad, blk.ff_pre.val, blk.ff_pre.grad, R * d_ff);
+    if (blk.swiglu) gpu_swiglu_backward(blk.ff_hidden.grad, blk.ff_pre.val, blk.ff_pre.grad, nullptr, R, d_ff);
+    else gpu_relu_backward(blk.ff_hidden.grad, blk.ff_pre.val, blk.ff_pre.grad, R * d_ff);
     // ff_pre = tambah(ff_lin1, bff1)
-    gpu_add_backward(blk.ff_pre.grad, blk.ff_lin1.grad, blk.bff1.grad, R, d_ff, 1);
+    gpu_add_backward(blk.ff_pre.grad, blk.ff_lin1.grad, blk.bff1.grad, R, L1, 1);
 #endif
     // ff_lin1 = matmul(X2_norm, Wff1)
-    gpu_matmul_backward(blk.X2_norm.val, blk.Wff1.val, blk.ff_lin1.grad, blk.X2_norm.grad, blk.Wff1.grad, R, d_model, d_ff);
+    gpu_matmul_backward(blk.X2_norm.val, blk.Wff1.val, blk.ff_lin1.grad, blk.X2_norm.grad, blk.Wff1.grad, R, d_model, L1);
     // X2_norm = layer_norm(X2, ln2) -> kontribusi ke-2 buat dX2 (akumulasi, X2 double)
     gpu_layernorm_backward_dout(blk.X2_norm.grad, blk.ln2_g.val, blk.xhat2, blk.invstd2, blk.X2.grad, blk.ln2_g.grad, blk.ln2_b.grad, R, d_model);
 
@@ -1064,6 +1084,12 @@ inline void gpu_upload_model_from_cpu(GpuModel& gm, ModelTransformer& cpu) {
             std::cerr << "!! model ber-norma campuran (LayerNorm + RMSNorm) dalam satu proses -- tidak didukung\n"; std::exit(1);
         }
         jenis = (int)cpu.rms; gk_norma_rms = cpu.rms;
+        static int jenis_ffn = -1;   // A3: FFN SwiGLU juga se-proses (bentuk blok dibuat dari gk_ffn_swiglu)
+        if ((jenis_ffn >= 0 && jenis_ffn != (int)cpu.swiglu) || gk_ffn_swiglu != cpu.swiglu) {
+            std::cerr << "!! FFN campuran (ReLU + SwiGLU) dalam satu proses, atau gk_ffn_swiglu tak diisi dari model -- tidak didukung\n";
+            std::exit(1);
+        }
+        jenis_ffn = (int)cpu.swiglu;
     }
     param_upload_d(gm.emb_karakter, cpu.emb_karakter->nilai);
     param_upload(gm.emb_posisi, cpu.emb_posisi->nilai);

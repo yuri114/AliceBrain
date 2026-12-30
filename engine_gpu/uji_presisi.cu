@@ -37,6 +37,7 @@ int main(int argc, char** argv) {
     char magic[8]; unsigned long long src, vs, n; f.read(magic, 8); f.read((char*)&src, 8); f.read((char*)&vs, 8); f.read((char*)&n, 8);
     std::vector<int32_t> tok(n); f.read((char*)tok.data(), 4 * n);
     if (!f || vs != (unsigned long long)cfg.vocab_size) { std::cerr << "berkas token tak cocok\n"; return 1; }
+    gk_ffn_swiglu = cpu.swiglu;   // A3
     GpuModel m = buat_gpu_model(cfg, B);
     for (int l = 0; l < cfg.n_layer; ++l) m.blocks.push_back(buat_gpu_block(cfg.d_model, cfg.n_head, cfg.d_ff, T, B));
     gpu_upload_model_from_cpu(m, cpu);
