@@ -145,6 +145,13 @@ terpangkas (ReLU 0,01%), pola yang sama dengan baseline yang dilatih di LR 0,001
 SwiGLU bertingkah seperti LR yang jauh lebih tinggi. SwiGLU di LR lebih rendah belum diuji; itu percobaan terpisah.
 Kodenya tetap ada di balik flag `ffn=swiglu`, tapi produksi tetap ReLU.
 
+Kandidat keempat, A4, mengganti embedding posisi terlatih dengan RoPE: Q dan K tiap head diputar menurut posisi tokennya,
+jadi skor atensi hanya bergantung pada jarak antar-token. Dengan d_head 89, 88 kolom diputar dan satu kolom dibiarkan.
+Embedding posisi tetap ada di checkpoint tapi berisi nol dan tidak dilatih (22.784 parameter terlatih hilang, −0,25%,
+sengaja tidak diganti supaya RoPE tidak mendapat keuntungan tambahan). Pretraining memakainya lewat flag `posisi=rope`.
+Jalur embedding posisi tetap identik bit dengan produksi. RoPE sudah dicek lawan turunan numerik, lawan autograd CPU, dan
+lawan FP64. Kecepatannya hampir sama (r = 1,007) tanpa tambahan VRAM.
+
 Kemajuan langkah 2: kernel matmul baru sudah lolos uji ketepatan (galat ≤ 1,6e-6) dan memangkas waktu per langkah
 53 → 44 ms (1,21×). Profil sesudahnya: kepala keluaran 31% waktu, matmul blok ~57%, atensi ~10%, Adam ~12%.
 Penyimpanan float untuk bobot induk, state optimizer, embedding, dan aliran residual (sakelar `-DGK_SIMPAN_F32`) juga

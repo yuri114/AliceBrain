@@ -62,6 +62,8 @@ def baca_ckpt(p):
         raise SystemExit("checkpoint RMSNorm (A2) belum didukung kuantisasi -- dukungan ditambahkan bila A2 diadopsi")
     if cfg[4] < 0:   # A3 (30 Des 2026): bit tanda d_ff = penanda FFN SwiGLU (engine/model.hpp PENANDA_SWIGLU)
         raise SystemExit("checkpoint FFN SwiGLU (A3) belum didukung kuantisasi -- dukungan ditambahkan bila A3 diadopsi")
+    if cfg[5] < 0:   # A4 (30 Des 2026): bit tanda seq_len = penanda RoPE (engine/model.hpp PENANDA_ROPE)
+        raise SystemExit("checkpoint RoPE (A4) belum didukung kuantisasi -- dukungan ditambahkan bila A4 diadopsi")
     w = np.frombuffer(b[24:], "<f8")
     lay, out, i = tata_letak(cfg), [], 0
     for kel, nama, sh, ax in lay:

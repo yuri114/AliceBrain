@@ -234,6 +234,41 @@ inline TensorPtr swiglu_tensor(const TensorPtr& a) {
     return out;
 }
 
+// RoPE (A4, 30 Des 2026; Su dkk. 2021): a = [T x d_head], baris = POSISI t (0..T-1) dalam urutan. Pasangan bersebelahan
+// (2i, 2i+1), i < n_rot/2, diputar sudut t * theta_i, theta_i = basis^(-2i/n_rot); kolom >= n_rot lewat apa adanya
+// (d_head ganjil 89 -> n_rot 88, kolom 88 tak diputar). Putaran ortogonal -> mundur = putaran sudut -t (transposnya).
+inline double rope_theta(int i, int n_rot, double basis = 10000.0) {
+    return std::pow(basis, -2.0 * i / static_cast<double>(n_rot));
+}
+inline TensorPtr rope_tensor(const TensorPtr& a, int n_rot) {
+    const int T = a->rows, C = a->cols, P = n_rot / 2;
+    std::vector<double> hasil(a->nilai);
+    for (int t = 0; t < T; ++t)
+        for (int i = 0; i < P; ++i) {
+            const double sud = t * rope_theta(i, n_rot), c = std::cos(sud), s = std::sin(sud);
+            const size_t k = (size_t)t * C + 2 * i;
+            const double x0 = a->nilai[k], x1 = a->nilai[k + 1];
+            hasil[k] = x0 * c - x1 * s;
+            hasil[k + 1] = x0 * s + x1 * c;
+        }
+    auto out = buat_tensor(T, C, std::move(hasil));
+    out->induk = {a};
+    Tensor* out_raw = out.get();
+    out->backward_lokal = [a, out_raw, T, C, P, n_rot]() {
+        for (int t = 0; t < T; ++t) {
+            for (int i = 0; i < P; ++i) {
+                const double sud = t * rope_theta(i, n_rot), c = std::cos(sud), s = std::sin(sud);
+                const size_t k = (size_t)t * C + 2 * i;
+                const double g0 = out_raw->grad[k], g1 = out_raw->grad[k + 1];
+                a->grad[k] += g0 * c + g1 * s;
+                a->grad[k + 1] += -g0 * s + g1 * c;
+            }
+            for (int j = 2 * P; j < C; ++j) a->grad[(size_t)t * C + j] += out_raw->grad[(size_t)t * C + j];
+        }
+    };
+    return out;
+}
+
 inline TensorPtr ambil_baris(const TensorPtr& tabel, int idx) {
     int n = tabel->cols;
     std::vector<double> hasil(tabel->nilai.begin() + static_cast<size_t>(idx) * n,

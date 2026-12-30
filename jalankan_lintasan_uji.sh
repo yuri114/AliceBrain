@@ -10,6 +10,7 @@
 #   a1           A1 d_head 89->88: kandidat d352 ff1408 lawan baseline d356 di fraksi 0,953 (waktu setara), seed 1337/1338
 #   a2           A2 RMSNorm: d356 norma=rms lawan baseline A0 (r = 1,000), seed 1337/1338; exe build_uji/lu2
 #   a3           A3 SwiGLU: d356 ffn=swiglu F 948 (param setara ff1424) lawan baseline A0 (r = 1,004), seed 1337/1338; exe build_uji/lu3
+#   a4           A4 RoPE: d356 posisi=rope (emb_posisi nol & beku) lawan baseline A0 (r = 1,007), seed 1337/1338; exe build_uji/lu4
 #
 # PAKAI (sesudah commit, supaya cap versi bersih):  bash build_gpu.sh build_uji/lu && bash jalankan_lintasan_uji.sh a0_d356
 # JEDA: Ctrl+C atau pkill -f "checkpoints/lu_" (aman kapan pun)     LANJUT: jalankan perintah tahap yang sama lagi
@@ -24,7 +25,8 @@ X=build_uji/lu
 # A2 dst. butuh exe yang mengenal flag norma=rms (27 Des 2026). Jalur LayerNorm exe baru IDENTIK BIT dgn exe A0/A1
 # (skor_sft_gpu_batch 96.871 skor sama persis), jadi baseline A0 tetap sah sebagai pembanding; exe lama tidak ditimpa.
 # A3 butuh exe yang mengenal flag ffn=swiglu (30 Des 2026); jalur ReLU-nya juga identik bit dgn produksi (cek yang sama).
-case "$TAHAP" in a2) X=build_uji/lu2 ;; a3) X=build_uji/lu3 ;; esac
+# A4 butuh exe yang mengenal flag posisi=rope (30 Des 2026); jalur embedding-posisinya identik bit dgn produksi (cek yang sama).
+case "$TAHAP" in a2) X=build_uji/lu2 ;; a3) X=build_uji/lu3 ;; a4) X=build_uji/lu4 ;; esac
 [ -x $X/train_gpu_cepat.exe ] || { echo "$X/train_gpu_cepat.exe belum ada -> bash build_gpu.sh $X"; exit 1; }
 jaga() { systemd-inhibit --what=sleep:idle --who=AliceBrain --why="lintasan uji algoritma" "$@"; }
 
@@ -79,6 +81,12 @@ case "$TAHAP" in
         run d356_a3swiglu_s1337 1337 356 948 0.0012 ffn=swiglu
         run d356_a3swiglu_s1338 1338 356 948 0.0012 ffn=swiglu
         ;;
-    *) echo "pakai: bash jalankan_lintasan_uji.sh a0_d356 | a0_d232_lr | a0_d232 <lr> | a1 | a2 | a3"; exit 1 ;;
+    a4)
+        # A4 RoPE di Q/K (n_rot 88 dari d_head 89, basis 10000), emb_posisi nol & beku (param terlatih -22.784, -0,25%).
+        # bench 80 W 9 pasang (30 Des): r = 1,007 -> waktu setara tanpa fraksi; pembanding = baseline A0 d356_lr0012 s1337/1338.
+        run d356_a4rope_s1337 1337 356 1424 0.0012 posisi=rope
+        run d356_a4rope_s1338 1338 356 1424 0.0012 posisi=rope
+        ;;
+    *) echo "pakai: bash jalankan_lintasan_uji.sh a0_d356 | a0_d232_lr | a0_d232 <lr> | a1 | a2 | a3 | a4"; exit 1 ;;
 esac
 echo "TAHAP $TAHAP SELESAI -> python ringkas_lintasan_uji.py"

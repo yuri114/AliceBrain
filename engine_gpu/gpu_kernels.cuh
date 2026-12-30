@@ -368,6 +368,35 @@ inline void gpu_swiglu_backward(const float* dh, const float* pre, float* dpre, 
 }
 
 // ============================================================================
+// RoPE (A4, 30 Des 2026) -- pasangan rope_tensor (engine/tensor.hpp). Diterapkan DI TEMPAT pada buffer Q/K gabungan (QKV_val:
+// z = 0..2H-1 = Q0..Q(H-1), K0..K(H-1), jarak antar-z `jarak_z`, baris r = urutan*T + t, d_head kolom). Maju memutar nilai;
+// mundur memutar gradien dgn sudut -t (putaran ortogonal -> transposnya) SESUDAH atensi-mundur, SEBELUM dW/dX proyeksi QKV
+// (dua-duanya hanya butuh QKV_grad & X_norm1, bukan nilai Q/K pra-putar). Tabel cs [T x P x 2] (cos, sin) double dihitung di
+// host dgn rope_theta yang SAMA dgn CPU; aritmetika putaran double, hasil dibulatkan ke float. Bendera proses gk_rope WAJIB
+// diisi pemanggil SEBELUM buat_gpu_block (pola gk_ffn_swiglu).
+// ============================================================================
+inline bool gk_rope = false;
+__global__ void gk_rope_putar(float* buf, const double* cs, long long jarak_z, int nz, int R, int T, int d_head, int P, int arah) {
+    const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long total = (long long)nz * R * P;
+    if (idx < total) {
+        const int i = (int)(idx % P); const long long zr = idx / P;
+        const int r = (int)(zr % R), z = (int)(zr / R), t = r % T;
+        float* p = buf + z * jarak_z + (long long)r * d_head + 2 * i;
+        const double c = cs[((size_t)t * P + i) * 2], s = arah * cs[((size_t)t * P + i) * 2 + 1];
+        const double x0 = p[0], x1 = p[1];
+        p[0] = static_cast<float>(x0 * c - x1 * s);
+        p[1] = static_cast<float>(x0 * s + x1 * c);
+    }
+}
+// arah +1: maju (nilai), -1: mundur (gradien).
+inline void gpu_rope_putar(float* buf, const double* cs, long long jarak_z, int nz, int R, int T, int d_head, int P, int arah) {
+    GK_JAM("lain: rope");
+    const long long total = (long long)nz * R * P;
+    gk_rope_putar<<<(unsigned)((total + 255) / 256), 256>>>(buf, cs, jarak_z, nz, R, T, d_head, P, arah);
+}
+
+// ============================================================================
 // transpos
 // ============================================================================
 __global__ void gk_transpose_forward(const float* a, float* c, int m, int n) {

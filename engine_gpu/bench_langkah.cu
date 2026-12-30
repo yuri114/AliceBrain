@@ -2,7 +2,8 @@
 // Meniru train_gpu.cu jalur batch persis: gpu_forward_batch (B urutan x seq_len) -> gpu_backward ->
 // gpu_scale_all_grad(1/B) -> gpu_clip_grad_norm -> gpu_adam_step_model. Token acak (biaya kernel tak
 // bergantung isi). Model diinisialisasi init lama; hanya waktu yang diukur, bukan loss.
-// Pakai: ./bench_langkah.exe <d_model> <d_ff> <n_layer> [langkah=200] [batch=16] [n_head=4] [ln|rms] [relu|swiglu]
+// Pakai: ./bench_langkah.exe <d_model> <d_ff> <n_layer> [langkah=200] [batch=16] [n_head=4] [ln|rms] [relu|swiglu] [emb|rope]
+//   rope (A4): RoPE di Q/K, emb_posisi nol & beku.
 //   swiglu (A3): d_ff = lebar F per cabang (W_ff1 jadi d x 2F).
 //   keluaran: ms/langkah alur (tanpa sinkronisasi tambahan) + rincian per tahap (dgn sinkronisasi).
 #include <iostream>
@@ -16,7 +17,7 @@ using Jam = std::chrono::steady_clock;
 static double ms(Jam::time_point a, Jam::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); }
 
 int main(int argc, char** argv) {
-    if (argc < 4) { std::cerr << "pakai: bench_langkah.exe <d_model> <d_ff> <n_layer> [langkah] [batch] [n_head] [ln|rms] [relu|swiglu]\n"; return 1; }
+    if (argc < 4) { std::cerr << "pakai: bench_langkah.exe <d_model> <d_ff> <n_layer> [langkah] [batch] [n_head] [ln|rms] [relu|swiglu] [emb|rope]\n"; return 1; }
     const int D = std::stoi(argv[1]), F = std::stoi(argv[2]), L = std::stoi(argv[3]);
     const int N = argc >= 5 ? std::stoi(argv[4]) : 200, B = argc >= 6 ? std::stoi(argv[5]) : 16;
     const int H = argc >= 7 ? std::stoi(argv[6]) : 4, T = 64, V = 8000;
@@ -32,8 +33,10 @@ int main(int argc, char** argv) {
     vram("konteks CUDA");
     ModelConfig cfg{V, L, D, H, F, T};
     const bool swiglu = argc >= 9 && std::string(argv[8]) == "swiglu";   // A3 (30 Des 2026): FFN SwiGLU
-    ModelTransformer cpu = buat_model(cfg, rng, swiglu);
+    const bool rope = argc >= 10 && std::string(argv[9]) == "rope";      // A4 (30 Des 2026): RoPE
+    ModelTransformer cpu = buat_model(cfg, rng, swiglu, rope);
     gk_ffn_swiglu = swiglu;
+    gk_rope = rope;
     cpu.rms = argc >= 8 && std::string(argv[7]) == "rms";   // A2 (27 Des 2026): norma RMSNorm
     GpuModel m = buat_gpu_model(cfg, B);
     vram("model (emb, kepala, buffer)");
@@ -89,7 +92,7 @@ int main(int argc, char** argv) {
     for (int i = 0; i < N; ++i) langkah(w);
     const double tot = w[0] + w[1] + w[2] + w[3];
     std::cout << std::fixed << std::setprecision(2)
-              << "bentuk d" << D << " ff" << F << " L" << L << " batch " << B << (cpu.rms ? " RMSNorm" : "") << (swiglu ? " SwiGLU" : "") << " | " << N << " langkah\n"
+              << "bentuk d" << D << " ff" << F << " L" << L << " batch " << B << (cpu.rms ? " RMSNorm" : "") << (swiglu ? " SwiGLU" : "") << (rope ? " RoPE" : "") << " | " << N << " langkah\n"
               << "  alur      : " << alur << " ms/langkah = " << (B * 1000.0 / alur) << " chunk/dtk\n"
               << "  rinci     : forward " << w[0] / N << " | backward " << w[1] / N << " | skala+clip " << w[2] / N
               << " | adam " << w[3] / N << " ms  (jumlah " << tot / N << ")\n"

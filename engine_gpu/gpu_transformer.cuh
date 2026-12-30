@@ -126,6 +126,8 @@ struct GpuBlock {
     int n_head, d_model, d_head, d_ff, panjang;
     bool swiglu = false;   // A3: FFN SwiGLU (gk_ffn_swiglu saat dibuat); d_ff = lebar F per cabang, lebar1 = 2F
     int lebar1 = 0;        // kolom keluaran W_ff1 = swiglu ? 2*d_ff : d_ff
+    bool rope = false;     // A4: RoPE di Q/K (gk_rope saat dibuat); rope_cs = tabel cos/sin [panjang x P x 2] bersama
+    const double* rope_cs = nullptr;
     int batch = 1;   // kapasitas urutan paralel (29 Sep 2026); buffer dialokasi batch*panjang baris
     std::vector<GpuParam> Wq, Wk, Wv;
     // GABUNG Q/K/V (22 Des 2026): val & grad ke-3H matriks proyeksi BERSEBELAHAN, urutan z = jenis*H + h (Q0..,K0..,V0..),
@@ -157,6 +159,29 @@ inline GpuBlock buat_gpu_block(int d_model, int n_head, int d_ff, int panjang, i
     b.n_head = n_head; b.d_model = d_model; b.d_head = d_model / n_head; b.d_ff = d_ff; b.panjang = panjang;
     b.batch = batch;
     b.swiglu = gk_ffn_swiglu; b.lebar1 = b.swiglu ? 2 * d_ff : d_ff;
+    b.rope = gk_rope;
+    if (b.rope) {   // A4: satu tabel per (panjang, d_head) untuk SEMUA blok se-proses
+#if defined(GK_BLOK_DOUBLE) || defined(GK_NAIF)
+        std::cerr << "!! RoPE hanya didukung jalur QKV gabungan (bukan GK_BLOK_DOUBLE / GK_NAIF)\n"; std::exit(1);
+#endif
+        static std::vector<std::pair<long long, double*>> tabel;
+        const int dh = d_model / n_head, P = rope_n_rot(dh) / 2;
+        const long long kunci = (long long)panjang * 100000 + dh;
+        double* cs = nullptr;
+        for (auto& e : tabel) if (e.first == kunci) cs = e.second;
+        if (!cs) {
+            std::vector<double> h((size_t)panjang * P * 2);
+            for (int t = 0; t < panjang; ++t)
+                for (int i = 0; i < P; ++i) {
+                    const double sud = t * rope_theta(i, rope_n_rot(dh));
+                    h[((size_t)t * P + i) * 2] = std::cos(sud); h[((size_t)t * P + i) * 2 + 1] = std::sin(sud);
+                }
+            CUDA_CHECK(gk_tetap(&cs, sizeof(double) * h.size()));
+            CUDA_CHECK(cudaMemcpy(cs, h.data(), sizeof(double) * h.size(), cudaMemcpyHostToDevice));
+            tabel.push_back({kunci, cs});
+        }
+        b.rope_cs = cs;
+    }
     const int L1 = b.lebar1;
     int d_head = b.d_head;
     const int R = batch * panjang;           // baris total
@@ -281,6 +306,9 @@ inline void forward_block(GpuBlock& blk, const gk_r* X_in, const float* mask, in
     // Q_z = X_norm1 W_z untuk ke-3H proyeksi sekaligus (batch z, A dipakai bersama).
     gpu_mm_df64(blk.X_norm1.val, d_model, 1, 0, blk.Wqkv_val, d_head, 1, (long long)d_model * d_head,
                 blk.QKV_val, (long long)blk.batch * panjang * d_head, R, d_head, d_model, 3 * n_head, false);   // jarak z = KAPASITAS
+    // A4: putar Q & K (z = 0..2H-1) di tempat; V tak disentuh.
+    if (blk.rope) gpu_rope_putar(blk.QKV_val, blk.rope_cs, (long long)blk.batch * panjang * d_head, 2 * n_head, R, panjang, d_head,
+                                 rope_n_rot(d_head) / 2, +1);
 #endif
     bool atn_gabung = false;
 #ifdef GK_ATN_V2
@@ -498,6 +526,8 @@ inline void backward_block(GpuBlock& blk, const gk_r* X_in, const gk_r* dXout_in
     {
         // jarak antar-z buffer Q/K/V = KAPASITAS (blk.batch), BUKAN n_seq aktif (bug 22 Des: validasi n_seq < batch salah tulis)
         const long long w = (long long)d_model * d_head, q = (long long)blk.batch * panjang * d_head;
+        // A4: dQ/dK masih terhadap Q/K TERPUTAR -> putar balik (sudut -t) jadi gradien terhadap keluaran proyeksi.
+        if (blk.rope) gpu_rope_putar(blk.QKV_grad, blk.rope_cs, q, 2 * n_head, R, panjang, d_head, rope_n_rot(d_head) / 2, -1);
         // dW_z += X_norm1^T dQ_z  (batch z)
         gk_cabang_mulai();   // GK_CABANG: dWqkv di aliran 2, bersamaan dgn dX_norm1
         gpu_mm_df64(blk.X_norm1.val, 1, d_model, 0, blk.QKV_grad, d_head, 1, q,
@@ -1090,6 +1120,14 @@ inline void gpu_upload_model_from_cpu(GpuModel& gm, ModelTransformer& cpu) {
             std::exit(1);
         }
         jenis_ffn = (int)cpu.swiglu;
+        static int jenis_rope = -1;   // A4: RoPE juga se-proses (blok dibuat dari gk_rope)
+        if ((jenis_rope >= 0 && jenis_rope != (int)cpu.rope) || gk_rope != cpu.rope
+            || (!gm.blocks.empty() && gm.blocks[0].rope != cpu.rope)) {
+            std::cerr << "!! posisi campuran (emb_posisi + RoPE) dalam satu proses, atau gk_rope tak diisi dari model SEBELUM "
+                         "buat_gpu_block -- tidak didukung (exe ini mungkin belum mendukung RoPE)\n";
+            std::exit(1);
+        }
+        jenis_rope = (int)cpu.rope;
     }
     param_upload_d(gm.emb_karakter, cpu.emb_karakter->nilai);
     param_upload(gm.emb_posisi, cpu.emb_posisi->nilai);
@@ -1272,4 +1310,6 @@ inline void gpu_backward(GpuModel& m, bool nolkan_grad_dulu = true) {
         backward_block(m.blocks[i], X_in, dXout, m.blocks[i].dX_in, m.mask, m.n_aktif);
     }
     gpu_embed_backward_tied_rows(m.blocks[0].dX_in, m.d_token, m.emb_karakter.grad, m.emb_posisi.grad, panjang, m.seq_len, d_model);
+    // A4: emb_posisi (nol) tak dipakai model RoPE -> gradiennya dibuang supaya Adam tak pernah menggerakkannya.
+    if (!m.blocks.empty() && m.blocks[0].rope) CUDA_CHECK(cudaMemset(m.emb_posisi.grad, 0, sizeof(float) * m.emb_posisi.size));
 }

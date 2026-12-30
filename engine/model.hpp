@@ -50,6 +50,13 @@ constexpr int PENANDA_RMS = static_cast<int>(0x80000000u);
 // (kolom 0..F-1 gerbang, F..2F-1 naik), b_ff1 [1 x 2F], W_ff2 [F x d] -> DAFTAR tensor checkpoint tetap sama, hanya bentuknya.
 // Exe/skrip lama melihat d_ff NEGATIF -> alokasi gagal / ukuran tak cocok -> DITOLAK cepat.
 constexpr int PENANDA_SWIGLU = static_cast<int>(0x80000000u);
+// PENANDA ARSITEKTUR (A4, 30 Des 2026): RoPE disimpan sebagai BIT TANDA cfg.seq_len di header (pola sama). Di memori cfg.seq_len
+// bersih; penandanya hidup di ModelTransformer::rope. RoPE memutar Q dan K tiap head (n_rot = d_head genap terbesar, basis
+// 10000, lihat rope_tensor) dan MENGGANTIKAN embedding posisi: emb_posisi tetap ADA di daftar tensor (format checkpoint sama)
+// tapi diisi NOL dan tidak ikut forward -> gradiennya nol, Adam tak menggerakkannya. Exe/skrip lama melihat seq_len NEGATIF ->
+// alokasi gagal / ukuran tak cocok -> DITOLAK cepat.
+constexpr int PENANDA_ROPE = static_cast<int>(0x80000000u);
+inline int rope_n_rot(int d_head) { return d_head & ~1; }
 
 struct ModelTransformer {
     TensorPtr emb_karakter, emb_posisi;
@@ -58,6 +65,7 @@ struct ModelTransformer {
     TensorPtr b_out;
     bool rms = false;   // A2: true = RMSNorm di semua norma (ln1, ln2, ln_akhir); beta disimpan tapi tak dipakai (tetap 0)
     bool swiglu = false;   // A3: true = FFN SwiGLU (lihat PENANDA_SWIGLU), false = ReLU
+    bool rope = false;     // A4: true = RoPE di Q/K, emb_posisi nol & tak dipakai (lihat PENANDA_ROPE)
 };
 
 struct ModelConfig {
@@ -119,11 +127,14 @@ inline TransformerBlock buat_block(const ModelConfig& cfg, std::mt19937& rng, bo
     return blok;
 }
 
-inline ModelTransformer buat_model(const ModelConfig& cfg, std::mt19937& rng, bool swiglu = false) {
+inline ModelTransformer buat_model(const ModelConfig& cfg, std::mt19937& rng, bool swiglu = false, bool rope = false) {
     ModelTransformer m;
     m.swiglu = swiglu;
+    m.rope = rope;
     m.emb_karakter = buat_parameter_acak(cfg.vocab_size, cfg.d_model, rng);
     m.emb_posisi = buat_parameter_acak(cfg.seq_len, cfg.d_model, rng);
+    // A4: tetap diacak dulu supaya aliran rng (jadi init semua bobot lain) SAMA dgn baseline, lalu dinolkan.
+    if (rope) std::fill(m.emb_posisi->nilai.begin(), m.emb_posisi->nilai.end(), 0.0);
     for (int l = 0; l < cfg.n_layer; ++l) m.blocks.push_back(buat_block(cfg, rng, swiglu));
     m.ln_akhir_gamma = buat_tensor(1, cfg.d_model, std::vector<double>(cfg.d_model, 1.0));
     m.ln_akhir_beta = buat_tensor(1, cfg.d_model, std::vector<double>(cfg.d_model, 0.0));
@@ -185,6 +196,7 @@ inline void simpan_model(const std::string& path, const ModelConfig& cfg, ModelT
         ModelConfig kepala = cfg;
         if (m.rms) kepala.n_head |= PENANDA_RMS;
         if (m.swiglu) kepala.d_ff |= PENANDA_SWIGLU;
+        if (m.rope) kepala.seq_len |= PENANDA_ROPE;
         f.write(reinterpret_cast<const char*>(&kepala), sizeof(kepala));
         for (auto& p : daftar_parameter(m)) simpan_tensor(f, p);
         f.flush();
@@ -264,7 +276,9 @@ inline bool muat_model_alq(const std::string& path, ModelConfig& cfg, ModelTrans
     cfg.n_head &= ~PENANDA_RMS;
     const bool swiglu = (cfg.d_ff & PENANDA_SWIGLU) != 0;
     cfg.d_ff &= ~PENANDA_SWIGLU;
-    m = buat_model(cfg, rng, swiglu);
+    const bool rope = (cfg.seq_len & PENANDA_ROPE) != 0;
+    cfg.seq_len &= ~PENANDA_ROPE;
+    m = buat_model(cfg, rng, swiglu, rope);
     m.rms = rms;
     for (auto& p : daftar_parameter(m)) {
         const int R = p->rows, C = p->cols;
@@ -312,7 +326,9 @@ inline bool muat_model(const std::string& path, ModelConfig& cfg, ModelTransform
     cfg.n_head &= ~PENANDA_RMS;
     const bool swiglu = (cfg.d_ff & PENANDA_SWIGLU) != 0;   // A3: penanda SwiGLU (lihat PENANDA_SWIGLU)
     cfg.d_ff &= ~PENANDA_SWIGLU;
-    m = buat_model(cfg, rng, swiglu);  // alokasi ukuran benar, isinya nanti ditimpa muat_tensor
+    const bool rope = (cfg.seq_len & PENANDA_ROPE) != 0;   // A4: penanda RoPE (lihat PENANDA_ROPE)
+    cfg.seq_len &= ~PENANDA_ROPE;
+    m = buat_model(cfg, rng, swiglu, rope);  // alokasi ukuran benar, isinya nanti ditimpa muat_tensor
     m.rms = rms;
 
     // Pemeriksaan ukuran file. Skema checkpoint itu cuma "cfg lalu nilai
@@ -338,13 +354,14 @@ inline bool muat_model(const std::string& path, ModelConfig& cfg, ModelTransform
 }
 
 inline TensorPtr multi_head_attention(const TensorPtr& X, TransformerBlock& blok,
-                                       int d_head, const TensorPtr& mask) {
+                                       int d_head, const TensorPtr& mask, bool rope = false) {
     int panjang = X->rows;
     double skala = 1.0 / std::sqrt(static_cast<double>(d_head));
     std::vector<TensorPtr> head_outputs;
     for (size_t h = 0; h < blok.W_q.size(); ++h) {
         auto Q = matmul(X, blok.W_q[h]);
         auto K = matmul(X, blok.W_k[h]);
+        if (rope) { Q = rope_tensor(Q, rope_n_rot(d_head)); K = rope_tensor(K, rope_n_rot(d_head)); }   // A4
         auto V = matmul(X, blok.W_v[h]);
         auto skor = kali_skalar(matmul(Q, transpos(K)), skala);
         TensorPtr skor_masked;
@@ -378,6 +395,7 @@ inline TensorPtr forward_batang(const std::vector<int>& input_idx, ModelTransfor
     baris_embedding.reserve(panjang);
     for (int t = 0; t < panjang; ++t) {
         auto tok = ambil_baris(m.emb_karakter, input_idx[t]);
+        if (m.rope) { baris_embedding.push_back(tok); continue; }   // A4: posisi lewat RoPE, emb_posisi tak dipakai
         auto pos = ambil_baris(m.emb_posisi, t);
         baris_embedding.push_back(tambah(tok, pos));
     }
@@ -385,7 +403,7 @@ inline TensorPtr forward_batang(const std::vector<int>& input_idx, ModelTransfor
 
     for (auto& blok : m.blocks) {
         auto X_norm1 = layer_norm_baris(X, blok.ln1_gamma, blok.ln1_beta, m.rms);
-        auto attn_out = multi_head_attention(X_norm1, blok, d_head, mask);
+        auto attn_out = multi_head_attention(X_norm1, blok, d_head, mask, m.rope);
         auto X2 = tambah(X, attn_out);
 
         auto X2_norm = layer_norm_baris(X2, blok.ln2_gamma, blok.ln2_beta, m.rms);

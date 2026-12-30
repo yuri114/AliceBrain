@@ -671,7 +671,11 @@ int main(int argc, char** argv) {
     //   ffn=swiglu  : (30 Des 2026, kandidat A3) FFN SwiGLU, silu(x W_g) * (x W_u) lalu W_ff2, alih-alih ReLU. Argumen d_ff
     //                 (ke-11) = lebar F PER CABANG; W_ff1 jadi [d x 2F]. Param setara ReLU ff1424 di d356 = F 948. Penanda
     //                 ikut checkpoint (engine/model.hpp PENANDA_SWIGLU); resume wajib flag yang SAMA (dicek). Tanpa flag = ReLU.
-    bool NORMA_RMS = false, FFN_SWIGLU = false;
+    //   posisi=rope : (30 Des 2026, kandidat A4) RoPE di Q & K tiap head (pasangan bersebelahan, n_rot = d_head genap terbesar,
+    //                 basis 10000) MENGGANTIKAN embedding posisi terlatih: emb_posisi tetap di checkpoint tapi NOL & beku.
+    //                 Penanda ikut checkpoint (engine/model.hpp PENANDA_ROPE); resume wajib flag yang SAMA (dicek). Tanpa
+    //                 flag = embedding posisi terlatih, persis seperti sebelumnya.
+    bool NORMA_RMS = false, FFN_SWIGLU = false, POSISI_ROPE = false;
     for (int a = 22; a < argc; ++a) {
         const std::string f = argv[a];
         if (f == "init_fanin") INIT_FANIN = true;
@@ -681,11 +685,13 @@ int main(int argc, char** argv) {
         else if (f == "norma=ln") NORMA_RMS = false;
         else if (f == "ffn=swiglu") FFN_SWIGLU = true;
         else if (f == "ffn=relu") FFN_SWIGLU = false;
-        else { std::cerr << "flag tak dikenal: " << f << " (init_fanin | clip=<x> | fraksi=<f> | norma=rms|ln | ffn=swiglu|relu)\n"; return 1; }
+        else if (f == "posisi=rope") POSISI_ROPE = true;
+        else if (f == "posisi=emb") POSISI_ROPE = false;
+        else { std::cerr << "flag tak dikenal: " << f << " (init_fanin | clip=<x> | fraksi=<f> | norma=rms|ln | ffn=swiglu|relu | posisi=rope|emb)\n"; return 1; }
     }
     std::cout << "Init: " << (INIT_FANIN ? "BERSKALA FAN-IN" : "tetap +/-0,1 (bawaan)") << " | ambang clip " << g_ambang_clip
               << " | offset " << (OFFSET_ACAK ? "ACAK per epoch" : "tetap") << " | norma " << (NORMA_RMS ? "RMSNorm" : "LayerNorm")
-              << " | ffn " << (FFN_SWIGLU ? "SwiGLU" : "ReLU") << "\n";
+              << " | ffn " << (FFN_SWIGLU ? "SwiGLU" : "ReLU") << " | posisi " << (POSISI_ROPE ? "RoPE" : "embedding") << "\n";
     if (KEDALAMAN_AWAL < 1 || KEDALAMAN_AWAL > MAX_ROUND) {
         std::cerr << "kedalaman awal (argumen ke-20) harus antara 1 dan n_layer ("
                    << MAX_ROUND << "), diberi " << KEDALAMAN_AWAL << ".";
@@ -731,14 +737,20 @@ int main(int argc, char** argv) {
                       << ", tapi flag meminta " << (FFN_SWIGLU ? "SwiGLU (ffn=swiglu)" : "ReLU (tanpa ffn=swiglu)") << " -- gak cocok.\n";
             return 1;
         }
+        if (model_cpu.rope != POSISI_ROPE) {
+            std::cerr << "Checkpoint " << path_resume << " berposisi " << (model_cpu.rope ? "RoPE" : "embedding")
+                      << ", tapi flag meminta " << (POSISI_ROPE ? "RoPE (posisi=rope)" : "embedding (tanpa posisi=rope)") << " -- gak cocok.\n";
+            return 1;
+        }
         ronde_mulai = cfg.n_layer;
         std::cout << "Lanjutin dari checkpoint: " << path_resume << " (ronde " << ronde_mulai << ")\n";
     } else {
         std::cout << "Gak ada checkpoint, mulai model baru dari ronde " << KEDALAMAN_AWAL << " (kedalaman awal " << KEDALAMAN_AWAL << " block).\n";
-        model_cpu = buat_model(cfg, rng, FFN_SWIGLU);
+        model_cpu = buat_model(cfg, rng, FFN_SWIGLU, POSISI_ROPE);
         model_cpu.rms = NORMA_RMS;
     }
     gk_ffn_swiglu = model_cpu.swiglu;   // A3: WAJIB sebelum buat_gpu_block
+    gk_rope = model_cpu.rope;           // A4: idem
 
     GpuModel model_gpu = buat_gpu_model(cfg, BATCH_PARALEL);
     for (size_t l = 0; l < model_cpu.blocks.size(); ++l)
