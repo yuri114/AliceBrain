@@ -93,7 +93,7 @@ state optimizer masih double. Checkpoint 72 MB.
 | 3 | Kuantisasi per matriks berdasarkan sensitivitas; embedding token sering presisi tinggi, token langka 4-bit (tanpa training) | **selesai di CPU:** berkas 72 MB → 9 MB (INT8, tanpa kerugian) atau 5,8 MB (campuran, loss +0,005); inferensi CPU memegang bobot 8/4-bit di memori (RAM 41 → 17–22 MB, identik bit); versi GPU belum |
 | 4 | ~~Paket 4: ukuran ubin dan split-K matmul dipilih per bentuk dari tabel hasil sapuan (`sapu_mm.cu`)~~ **selesai, tidak dipasang** | langkah penuh tidak lebih cepat di GPU ini (terikat daya 80 W); alat tetap berguna untuk GPU lain |
 | 5 | Lintasan uji algoritma: run proksi 1 epoch (~40 menit), derau 3 seed, LR baseline dicek, waktu GPU setara | ✓ selesai 27 Des: ambang dikunci 0,010, LR 0,0012 di d356 dan d232 |
-| 6 | Kandidat algoritma, murah dulu: ~~dimensi ramah kernel (d_head 89 → 88)~~ seri, ~~RMSNorm~~ seri, ~~SwiGLU~~ kalah (tak stabil), RoPE, optimizer baru (Muon dkk.) | loss lebih rendah pada waktu GPU yang sama; pemenang dikonfirmasi run penuh dan diulang di model lebih kecil |
+| 6 | Kandidat algoritma, murah dulu: ~~dimensi ramah kernel (d_head 89 → 88)~~ seri, ~~RMSNorm~~ seri, ~~SwiGLU~~ kalah (tak stabil), ~~RoPE~~ kalah, optimizer baru (Muon dkk.) | loss lebih rendah pada waktu GPU yang sama; pemenang dikonfirmasi run penuh dan diulang di model lebih kecil |
 | 7 | Tensor core BF16 sesudah arsitektur final, lalu tabel matmul disapu ulang | prototipe −26% per langkah; butuh run validasi |
 | 8 | Nanti, saat model besar: Adam 8-bit, gradient checkpointing; kuantisasi versi GPU | memori 2–4× lagi |
 
@@ -151,6 +151,11 @@ Embedding posisi tetap ada di checkpoint tapi berisi nol dan tidak dilatih (22.7
 sengaja tidak diganti supaya RoPE tidak mendapat keuntungan tambahan). Pretraining memakainya lewat flag `posisi=rope`.
 Jalur embedding posisi tetap identik bit dengan produksi. RoPE sudah dicek lawan turunan numerik, lawan autograd CPU, dan
 lawan FP64. Kecepatannya hampir sama (r = 1,007) tanpa tambahan VRAM.
+
+Hasil A4 (31 Des): **kalah, tidak dipakai**. Val loss RoPE 2,820 dan 2,827, lawan 2,772 dan 2,775 untuk embedding posisi
+(rata +0,050, ambang 0,010). Berbeda dengan SwiGLU, training-nya stabil (gradien setara baseline), tetapi loss latihan juga
+~0,05 lebih buruk: RoPE belajar lebih lambat di model ini. Di uji kecil (korpus kecil) RoPE justru lebih baik; sebab
+perbedaan itu belum diketahui. Kodenya tetap ada di balik flag `posisi=rope`, tapi produksi tetap embedding posisi.
 
 Kemajuan langkah 2: kernel matmul baru sudah lolos uji ketepatan (galat ≤ 1,6e-6) dan memangkas waktu per langkah
 53 → 44 ms (1,21×). Profil sesudahnya: kepala keluaran 31% waktu, matmul blok ~57%, atensi ~10%, Adam ~12%.
