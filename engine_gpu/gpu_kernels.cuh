@@ -376,6 +376,8 @@ inline void gpu_swiglu_backward(const float* dh, const float* pre, float* dpre, 
 // diisi pemanggil SEBELUM buat_gpu_block (pola gk_ffn_swiglu).
 // ============================================================================
 inline bool gk_rope = false;
+// A5 (31 Des 2026): Muon utk matriks blok (engine_gpu/gpu_muon.cuh); bendera se-proses, diisi SEBELUM langkah optimizer pertama.
+inline bool gk_muon = false;
 __global__ void gk_rope_putar(float* buf, const double* cs, long long jarak_z, int nz, int R, int T, int d_head, int P, int arah) {
     const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     const long long total = (long long)nz * R * P;

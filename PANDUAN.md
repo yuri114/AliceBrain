@@ -121,7 +121,7 @@ Arti argumen (urut):
 | 19 | `4` | kedalaman awal; samakan dengan argumen 14 agar langsung melatih semua layer |
 | 20 | `-` | offset chunk: `-` tetap, `offset_acak` acak per epoch |
 | 21 | `16` | batch (chunk per langkah, 1–256) |
-| 22+ | | flag opsional: `init_fanin`, `clip=<x>`, `fraksi=<f>` (pakai f bagian data training, diambil rata dari seluruh korpus supaya campuran sumbernya tetap; validasi tidak terpengaruh), `norma=rms` (eksperimen: RMSNorm alih-alih LayerNorm, lihat catatan di bawah), `ffn=swiglu` (eksperimen: FFN SwiGLU alih-alih ReLU, lihat catatan di bawah), `posisi=rope` (eksperimen: RoPE alih-alih embedding posisi, lihat catatan di bawah) |
+| 22+ | | flag opsional: `init_fanin`, `clip=<x>`, `fraksi=<f>` (pakai f bagian data training, diambil rata dari seluruh korpus supaya campuran sumbernya tetap; validasi tidak terpengaruh), `norma=rms` (eksperimen: RMSNorm alih-alih LayerNorm, lihat catatan di bawah), `ffn=swiglu` (eksperimen: FFN SwiGLU alih-alih ReLU, lihat catatan di bawah), `posisi=rope` (eksperimen: RoPE alih-alih embedding posisi, lihat catatan di bawah), `opt=muon` (eksperimen: optimizer Muon untuk matriks blok, lihat catatan di bawah) |
 
 **Catatan `norma=rms` (eksperimen A2).** Model baru dibuat dengan RMSNorm, dan penandanya ikut tersimpan di header checkpoint.
 Melanjutkan training wajib memakai flag yang sama dengan checkpoint-nya. Program pretraining, SFT, DPO dan skor bisa memuat
@@ -140,6 +140,13 @@ terakhir dibiarkan. Embedding posisi terlatih tidak dipakai lagi. Tensornya teta
 tapi isinya nol dan tidak ikut dilatih. Penandanya ikut tersimpan di header checkpoint, dan melanjutkan training wajib
 memakai flag yang sama. Untuk sementara hanya pretraining yang memuatnya. SFT, DPO, skor, `generate_ringan` dan skrip
 kuantisasi menolaknya dengan pesan jelas, begitu juga exe lama (sebelum 30 Des 2026).
+
+**Catatan `opt=muon` (eksperimen A5).** Matriks blok (W_q, W_k, W_v, W_o, W_ff1, W_ff2) dilatih dengan Muon: arah
+pembaruannya diambil dari momentum yang diortogonalkan (5 iterasi Newton-Schulz, di tensor core FP16). Embedding, LayerNorm
+dan bias tetap memakai Adam. LR dan weight decay yang sama dengan Adam bisa dipakai langsung. Arsitekturnya tidak berubah,
+jadi checkpoint hasilnya bisa dibaca semua alat seperti biasa. Yang berbeda hanya berkas state training: ia menyimpan jenis
+optimizer, dan melanjutkan training wajib memakai flag yang sama. Exe lama tidak mengenali berkas state Muon dan akan
+mengulang ronde dari awal. Muon hanya ada di build p2/p3 (bawaan), dan satu langkahnya ~1,5x lebih lama dari Adam di L4 d356.
 
 Jumlah head selalu 4, jadi d_model harus habis dibagi 4.
 
@@ -265,9 +272,10 @@ Heuristik bawaan sudah membaca jumlah SM GPU saat jalan, tapi tabel hasil ukur l
    ```bash
    ./bench_langkah.exe 356 1424 4 300 16      # bandingkan build dengan TABEL=1 lawan tanpa tabel, bergantian
    # argumen opsional ke-6 = n_head, ke-7 = rms untuk mengukur model ber-RMSNorm, ke-8 = swiglu (d_ff = F per cabang),
-   # ke-9 = rope
+   # ke-9 = rope, ke-10 = muon
    ./bench_langkah.exe 356 948 4 300 16 4 ln swiglu   # contoh: SwiGLU F 948
    ./bench_langkah.exe 356 1424 4 300 16 4 ln relu rope   # contoh: RoPE
+   ./bench_langkah.exe 356 1424 4 300 16 4 ln relu emb muon   # contoh: Muon
    ```
 
 Tabel menyimpan nama GPU dan jumlah SM tempat ia diukur. Bila dijalankan di GPU lain, program mencetak peringatan, lalu
@@ -295,6 +303,15 @@ python banding_presisi.py g_lama.bin g_baru.bin
 Pada engine produksi, 272 dari 320 tensor gradien identik bit antar-run. Sisanya memakai penjumlahan atomik, sehingga
 berbeda di digit kecil bahkan antara dua run build yang sama. Jadi "tidak berubah" artinya: 272/320 identik, dan galat
 relatif tensor lainnya sekecil perbandingan dua run build lama.
+
+Kalau mengubah kode Muon, bandingkan langkahnya dengan rujukan CPU (dibangun dengan `ALAT=1`):
+
+```bash
+./uji_muon.exe            # bawaan L4 d356 ff1424 batch 16
+```
+
+Lolos bila galat pembaruan tiap matriks sekitar 1e-3 (wajar untuk FP16) dan parameter non-blok persis sama dengan jalur
+Adam (`0 dari ... elemen beda`; program keluar dengan kode 2 bila tidak).
 
 Perubahan yang **mengubah angka** (bukan sekadar mempercepat) di proyek ini selalu divalidasi dengan run penuh
 (pretraining + SFT + set kontrol) terhadap hasil lama, dengan batas yang ditetapkan sebelum hasilnya keluar.

@@ -32,7 +32,7 @@ elif [ "$PRESISI" = "p3" ]; then SAKELAR="-DGK_MM_F32 -DGK_KEPALA_F32 -DGK_SIMPA
 elif [ "$PRESISI" = "df64" ]; then SAKELAR=""
 else echo "PRESISI harus f32, p1, p2, p3 atau df64"; exit 1; fi
 # 26 Des 2026 (paket 4, opsional): TABEL=1 -> konfig/S matmul per bentuk dari engine_gpu/gpu_mm_tabel.cuh (hasil sapu_mm.exe;
-#   hanya berlaku di GPU tempat tabel diukur). ALAT=1 -> ikut bangun alat ukur: sapu_mm, bench_langkah, uji_presisi (GPU) dan
+#   hanya berlaku di GPU tempat tabel diukur). ALAT=1 -> ikut bangun alat ukur: sapu_mm, bench_langkah, uji_presisi, uji_muon (GPU) dan
 #   latih_vocab (CPU). Lihat PANDUAN.md.
 SAKELAR_DASAR="$SAKELAR"
 if [ "${TABEL:-0}" = "1" ]; then
@@ -64,6 +64,7 @@ if [ "${ALAT:-0}" = "1" ]; then
     fi
     bangun "$NVCC -Iengine_gpu" engine_gpu/bench_langkah.cu bench_langkah.exe
     bangun "$NVCC" engine_gpu/uji_presisi.cu   uji_presisi.exe
+    bangun "$NVCC" engine_gpu/uji_muon.cu      uji_muon.exe       # A5 (31 Des 2026): Muon GPU lawan rujukan CPU
     bangun "g++ -O2 -std=c++17" tokenizer/latih_vocab.cpp latih_vocab.exe
 fi
 exit $gagal

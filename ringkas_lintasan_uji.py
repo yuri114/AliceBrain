@@ -50,6 +50,10 @@ dasar = "lr" + a.lr_dasar
 PEMBANDING = {
     "a1d352": dasar + "f0953",   # A1 d_head 89->88; r bench 220 W = 0,953 (27 Des)
 }
+# Run INFO (bukan kandidat, tak diberi putusan): dicetak bedanya saja.
+INFO = {
+    "a5muonpenuh": "info: Muon token-setara, waktu GPU 1,465x -- bukan putusan",   # A5 (31 Des)
+}
 sd = {}
 for (uk, var), d in sorted(kel.items()):
     if var == dasar and len(d) >= 2:
@@ -78,6 +82,8 @@ for (uk, var), d in sorted(kel.items()):
     cek_lr = re.fullmatch(r"lr\d+", var) is not None   # cek LR baseline (d356 & d232): cukup 1 seed (seed 1337)
     if bf:
         put = "(info: baseline fraksi lawan baseline penuh, bukan kandidat)"
+    elif var in INFO:
+        put = "(%s)" % INFO[var]
     elif ambang is None:
         put = "(ambang belum ada)"
     elif not cek_lr and len(pas) < 2:

@@ -93,7 +93,7 @@ state optimizer masih double. Checkpoint 72 MB.
 | 3 | Kuantisasi per matriks berdasarkan sensitivitas; embedding token sering presisi tinggi, token langka 4-bit (tanpa training) | **selesai di CPU:** berkas 72 MB → 9 MB (INT8, tanpa kerugian) atau 5,8 MB (campuran, loss +0,005); inferensi CPU memegang bobot 8/4-bit di memori (RAM 41 → 17–22 MB, identik bit); versi GPU belum |
 | 4 | ~~Paket 4: ukuran ubin dan split-K matmul dipilih per bentuk dari tabel hasil sapuan (`sapu_mm.cu`)~~ **selesai, tidak dipasang** | langkah penuh tidak lebih cepat di GPU ini (terikat daya 80 W); alat tetap berguna untuk GPU lain |
 | 5 | Lintasan uji algoritma: run proksi 1 epoch (~40 menit), derau 3 seed, LR baseline dicek, waktu GPU setara | ✓ selesai 27 Des: ambang dikunci 0,010, LR 0,0012 di d356 dan d232 |
-| 6 | Kandidat algoritma, murah dulu: ~~dimensi ramah kernel (d_head 89 → 88)~~ seri, ~~RMSNorm~~ seri, ~~SwiGLU~~ kalah (tak stabil), ~~RoPE~~ kalah, optimizer baru (Muon dkk.) | loss lebih rendah pada waktu GPU yang sama; pemenang dikonfirmasi run penuh dan diulang di model lebih kecil |
+| 6 | Kandidat algoritma, murah dulu: ~~dimensi ramah kernel (d_head 89 → 88)~~ seri, ~~RMSNorm~~ seri, ~~SwiGLU~~ kalah (tak stabil), ~~RoPE~~ kalah, ~~optimizer Muon~~ seri (waktu GPU setara) | loss lebih rendah pada waktu GPU yang sama; pemenang dikonfirmasi run penuh dan diulang di model lebih kecil |
 | 7 | Tensor core BF16 sesudah arsitektur final, lalu tabel matmul disapu ulang | prototipe −26% per langkah; butuh run validasi |
 | 8 | Nanti, saat model besar: Adam 8-bit, gradient checkpointing; kuantisasi versi GPU | memori 2–4× lagi |
 
@@ -156,6 +156,23 @@ Hasil A4 (31 Des): **kalah, tidak dipakai**. Val loss RoPE 2,820 dan 2,827, lawa
 (rata +0,050, ambang 0,010). Berbeda dengan SwiGLU, training-nya stabil (gradien setara baseline), tetapi loss latihan juga
 ~0,05 lebih buruk: RoPE belajar lebih lambat di model ini. Di uji kecil (korpus kecil) RoPE justru lebih baik; sebab
 perbedaan itu belum diketahui. Kodenya tetap ada di balik flag `posisi=rope`, tapi produksi tetap embedding posisi.
+
+Kandidat kelima, A5, mengganti Adam dengan Muon untuk matriks blok (W_q, W_k, W_v, W_o, W_ff1, W_ff2). Muon mengambil
+momentum gradien lalu "meratakannya" dengan 5 iterasi Newton-Schulz, sehingga semua arah pembaruan berbobot setara.
+Embedding, LayerNorm dan bias tetap memakai Adam. Skala pembaruannya mengikuti Moonlight, sehingga LR 0,0012 dan weight
+decay 0,01 dipakai ulang tanpa disetel. Perkalian matriks Newton-Schulz berjalan di tensor core FP16. Ini aman karena
+masukannya sudah dinormalisasi, dan hasilnya cocok dengan rujukan CPU double sampai galat 1,5e-3. Pretraining memakainya
+lewat flag `opt=muon`. Di model ini Muon mahal: satu langkah 1,47x lebih lama dari Adam, karena batch kita kecil (1.024 token
+per langkah). Karena itu A5 diuji pada waktu GPU yang sama, yaitu Muon hanya mendapat 68% data epoch. Di uji kecil, Muon jauh
+lebih baik (val 3,705 lawan 3,93 untuk Adam, pada jumlah langkah sama).
+
+Hasil A5 (31 Des): seri, tidak dipakai. Pada waktu GPU yang sama, Muon sedikit lebih buruk dari Adam: val 2,7856 dan
+2,7789 lawan 2,7723 dan 2,7747 (selisih +0,013 dan +0,004, rata-rata +0,009, di bawah ambang 0,010). Training stabil
+(gradien p99 63, dipangkas 0,04%). Keunggulan Muon per langkah di uji kecil tidak cukup menutup langkahnya yang 1,47x lebih
+mahal. Kodenya tetap ada di balik flag `opt=muon`, tapi produksi tetap Adam. Satu run info dengan jumlah token yang sama
+(di luar putusan, satu seed) menunjukkan Muon jauh lebih untung per token: val 2,7295 lawan 2,7723 (−0,043, sekitar sepuluh
+kali simpangan antar-seed). Jadi yang kalah bukan algoritmanya, tapi biaya Newton-Schulz di batch kecil kita. Taksiran
+kasar dari dua titik: Muon menang dengan margin bila langkahnya ≤ ~1,23x Adam (kini 1,47x).
 
 Kemajuan langkah 2: kernel matmul baru sudah lolos uji ketepatan (galat ≤ 1,6e-6) dan memangkas waktu per langkah
 53 → 44 ms (1,21×). Profil sesudahnya: kepala keluaran 31% waktu, matmul blok ~57%, atensi ~10%, Adam ~12%.

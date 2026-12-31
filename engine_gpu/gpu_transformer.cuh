@@ -685,6 +685,8 @@ struct GpuModel {
     float* d_skala_baris = nullptr;  // pengali dlogits per baris (gpu_skala_dlogits_baris)
 #ifdef GK_SIMPAN_F32
     GkSegAdam* d_seg_adam = nullptr; int2* d_potong_adam = nullptr; int n_potong_adam = 0; int n_blok_adam = -1; double wd_adam = -1.0;   // K3
+    // A5 Muon: potongan Adam TANPA matriks blok (yang di-Muon); tabel segmen & potongan penuh tetap dipakai norma/clip.
+    int2* d_potong_adam_saja = nullptr; int n_potong_adam_saja = 0;
     // K4: skala gradien tertunda (host), faktor clip (device) + apakah clip dipanggil sejak Adam terakhir, log norma device,
     // akumulator loss device, staging token ber-pinned (cincin 4 slot + event).
     double skala_tunda = 1.0; float* d_klip = nullptr; bool klip_aktif = false;
@@ -983,35 +985,60 @@ inline void gpu_adagrad_step_model(GpuModel& m, float lr) {
 // bias / LayerNorm / emb_posisi tidak.
 inline void gk_adam_siapkan(GpuModel& m, double wd) {
     std::vector<GkSegAdam> seg;
-    auto tambah = [&](GpuParam& p, double w) { seg.push_back({p.val, p.grad, p.m, p.akum, p.size, w}); };
+    std::vector<char> muon;   // A5: 1 = matriks blok (di-Muon bila gk_muon) -> tak masuk potongan Adam-saja
+    auto tambah = [&](GpuParam& p, double w, char mu = 0) { seg.push_back({p.val, p.grad, p.m, p.akum, p.size, w}); muon.push_back(mu); };
     seg.push_back({m.emb_karakter.val, m.emb_karakter.grad, m.emb_karakter.m, m.emb_karakter.akum, m.emb_karakter.size, wd});
+    muon.push_back(0);
     tambah(m.emb_posisi, 0); tambah(m.ln_akhir_g, 0); tambah(m.ln_akhir_b, 0); tambah(m.b_out, 0);
     for (auto& blk : m.blocks) {
-        for (auto& p : blk.Wq) tambah(p, wd);
-        for (auto& p : blk.Wk) tambah(p, wd);
-        for (auto& p : blk.Wv) tambah(p, wd);
-        tambah(blk.Wo, wd); tambah(blk.Wff1, wd); tambah(blk.Wff2, wd);
+        for (auto& p : blk.Wq) tambah(p, wd, 1);
+        for (auto& p : blk.Wk) tambah(p, wd, 1);
+        for (auto& p : blk.Wv) tambah(p, wd, 1);
+        tambah(blk.Wo, wd, 1); tambah(blk.Wff1, wd, 1); tambah(blk.Wff2, wd, 1);
         tambah(blk.ln1_g, 0); tambah(blk.ln1_b, 0); tambah(blk.ln2_g, 0); tambah(blk.ln2_b, 0);
         tambah(blk.bff1, 0); tambah(blk.bff2, 0);
     }
-    std::vector<int2> pot;
+    std::vector<int2> pot, pot_saja;
     for (int i = 0; i < (int)seg.size(); ++i)
-        for (int a = 0; a < seg[i].n; a += GK_ADAM_POTONG) pot.push_back(make_int2(i, a));
+        for (int a = 0; a < seg[i].n; a += GK_ADAM_POTONG) { pot.push_back(make_int2(i, a)); if (!muon[i]) pot_saja.push_back(make_int2(i, a)); }
     if (m.d_seg_adam) { cudaFree(m.d_seg_adam); cudaFree(m.d_potong_adam); }
+    if (m.d_potong_adam_saja) { cudaFree(m.d_potong_adam_saja); m.d_potong_adam_saja = nullptr; }
     CUDA_CHECK(cudaMalloc(&m.d_seg_adam, sizeof(GkSegAdam) * seg.size()));
     CUDA_CHECK(cudaMalloc(&m.d_potong_adam, sizeof(int2) * pot.size()));
     CUDA_CHECK(cudaMemcpy(m.d_seg_adam, seg.data(), sizeof(GkSegAdam) * seg.size(), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(m.d_potong_adam, pot.data(), sizeof(int2) * pot.size(), cudaMemcpyHostToDevice));
+    if (gk_muon) {
+        CUDA_CHECK(cudaMalloc(&m.d_potong_adam_saja, sizeof(int2) * pot_saja.size()));
+        CUDA_CHECK(cudaMemcpy(m.d_potong_adam_saja, pot_saja.data(), sizeof(int2) * pot_saja.size(), cudaMemcpyHostToDevice));
+        m.n_potong_adam_saja = (int)pot_saja.size();
+    }
     m.n_potong_adam = (int)pot.size(); m.n_blok_adam = (int)m.blocks.size(); m.wd_adam = wd;
 }
 #endif
+#if defined(GK_SIMPAN_F32) && defined(GK_MM_V3)
+#include "gpu_muon.cuh"   // A5 (31 Des 2026)
+#endif
 inline void gpu_adam_step_model(GpuModel& m, double lr, int langkah_t, double wd = 0.0) { GK_JAM("lain: adam_step_model");
+#if !(defined(GK_SIMPAN_F32) && defined(GK_MM_V3) && defined(GK_TUNDA))
+    if (gk_muon) { std::cerr << "!! Muon (A5) butuh build p2/p3 (GK_SIMPAN_F32 + GK_MM_V3, sinkronisasi ditunda)\n"; std::exit(1); }
+#endif
 #if defined(GK_SIMPAN_F32) && !defined(GK_ADAM_PER_PARAM)   // GK_ADAM_PER_PARAM: jalur lama, hanya utk uji_adam.cu
     // wd tertanam di tabel -> bangun ulang juga bila wd berubah (praktiknya tetap sepanjang run).
     if (m.n_blok_adam != (int)m.blocks.size() || wd != m.wd_adam) gk_adam_siapkan(m, wd);
     const double b1 = 0.9, b2 = 0.999, eps = 1e-8;
     const double kb1 = 1.0 - std::pow(b1, langkah_t), kb2 = 1.0 - std::pow(b2, langkah_t);
 #ifdef GK_TUNDA
+#ifdef GK_MM_V3
+    if (gk_muon) {   // A5: Adam hanya utk non-matriks-blok (kernel & aritmetika per elemen sama), matriks blok lewat Muon
+        if (!m.d_potong_adam_saja) gk_adam_siapkan(m, wd);
+        gk_adam_lebur<<<m.n_potong_adam_saja, 256>>>(m.d_seg_adam, m.d_potong_adam_saja, (gk_adam_t)lr, (gk_adam_t)b1,
+                                                     (gk_adam_t)b2, (gk_adam_t)eps, (gk_adam_t)kb1, (gk_adam_t)kb2,
+                                                     (gk_adam_t)m.skala_tunda, m.klip_aktif ? m.d_klip : nullptr);
+        gk_muon_langkah(m, lr, wd, m.skala_tunda, m.klip_aktif ? m.d_klip : nullptr);
+        m.skala_tunda = 1.0; m.klip_aktif = false;
+        return;
+    }
+#endif
     gk_adam_lebur<<<m.n_potong_adam, 256>>>(m.d_seg_adam, m.d_potong_adam, (gk_adam_t)lr, (gk_adam_t)b1, (gk_adam_t)b2,
                                             (gk_adam_t)eps, (gk_adam_t)kb1, (gk_adam_t)kb2,
                                             (gk_adam_t)m.skala_tunda, m.klip_aktif ? m.d_klip : nullptr);

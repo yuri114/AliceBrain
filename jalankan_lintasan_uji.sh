@@ -11,6 +11,8 @@
 #   a2           A2 RMSNorm: d356 norma=rms lawan baseline A0 (r = 1,000), seed 1337/1338; exe build_uji/lu2
 #   a3           A3 SwiGLU: d356 ffn=swiglu F 948 (param setara ff1424) lawan baseline A0 (r = 1,004), seed 1337/1338; exe build_uji/lu3
 #   a4           A4 RoPE: d356 posisi=rope (emb_posisi nol & beku) lawan baseline A0 (r = 1,007), seed 1337/1338; exe build_uji/lu4
+#   a5           A5 Muon: d356 opt=muon di fraksi 0,683 (r = 1,465 -> waktu GPU setara) lawan baseline A0, seed 1337/1338; lalu
+#                1 run INFO token-setara (opt=muon penuh, s1337, bukan putusan); exe build_uji/lu5
 #
 # PAKAI (sesudah commit, supaya cap versi bersih):  bash build_gpu.sh build_uji/lu && bash jalankan_lintasan_uji.sh a0_d356
 # JEDA: Ctrl+C atau pkill -f "checkpoints/lu_" (aman kapan pun)     LANJUT: jalankan perintah tahap yang sama lagi
@@ -26,7 +28,9 @@ X=build_uji/lu
 # (skor_sft_gpu_batch 96.871 skor sama persis), jadi baseline A0 tetap sah sebagai pembanding; exe lama tidak ditimpa.
 # A3 butuh exe yang mengenal flag ffn=swiglu (30 Des 2026); jalur ReLU-nya juga identik bit dgn produksi (cek yang sama).
 # A4 butuh exe yang mengenal flag posisi=rope (30 Des 2026); jalur embedding-posisinya identik bit dgn produksi (cek yang sama).
-case "$TAHAP" in a2) X=build_uji/lu2 ;; a3) X=build_uji/lu3 ;; a4) X=build_uji/lu4 ;; esac
+# A5 butuh exe yang mengenal flag opt=muon (31 Des 2026); jalur maju identik bit dgn produksi (cek yang sama), jalur Adam
+# setara (kernel & potongan sama; uji_muon: parameter non-blok identik bit).
+case "$TAHAP" in a2) X=build_uji/lu2 ;; a3) X=build_uji/lu3 ;; a4) X=build_uji/lu4 ;; a5) X=build_uji/lu5 ;; esac
 [ -x $X/train_gpu_cepat.exe ] || { echo "$X/train_gpu_cepat.exe belum ada -> bash build_gpu.sh $X"; exit 1; }
 jaga() { systemd-inhibit --what=sleep:idle --who=AliceBrain --why="lintasan uji algoritma" "$@"; }
 
@@ -87,6 +91,15 @@ case "$TAHAP" in
         run d356_a4rope_s1337 1337 356 1424 0.0012 posisi=rope
         run d356_a4rope_s1338 1338 356 1424 0.0012 posisi=rope
         ;;
-    *) echo "pakai: bash jalankan_lintasan_uji.sh a0_d356 | a0_d232_lr | a0_d232 <lr> | a1 | a2 | a3 | a4"; exit 1 ;;
+    a5)
+        # A5 Muon utk matriks blok (NS5 tensor core FP16, skala Moonlight 0,2 sqrt(max) -> LR 0,0012 & wd 0,01 dipakai ulang),
+        # Adam utk sisanya. bench 80 W 9 pasang (31 Des): r = 1,465 (Muon lebih lambat) -> waktu GPU setara: KANDIDAT di
+        # fraksi 1/r = 0,683, baseline A0 penuh (sudah ada). Pembanding berpasangan seed 1337/1338.
+        run d356_a5muon_s1337 1337 356 1424 0.0012 opt=muon fraksi=0.683
+        run d356_a5muon_s1338 1338 356 1424 0.0012 opt=muon fraksi=0.683
+        # INFO (bukan putusan): Muon token-setara (epoch penuh, waktu GPU 1,465x) -> seberapa besar untung per token.
+        run d356_a5muonpenuh_s1337 1337 356 1424 0.0012 opt=muon
+        ;;
+    *) echo "pakai: bash jalankan_lintasan_uji.sh a0_d356 | a0_d232_lr | a0_d232 <lr> | a1 | a2 | a3 | a4 | a5"; exit 1 ;;
 esac
 echo "TAHAP $TAHAP SELESAI -> python ringkas_lintasan_uji.py"

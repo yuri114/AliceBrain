@@ -29,6 +29,7 @@
 !/engine_gpu/uji_mm.cu
 !/engine_gpu/sapu_mm.cu
 !/engine_gpu/uji_adam.cu
+!/engine_gpu/uji_muon.cu
 
 # --- tokenizer BPE ---
 !/tokenizer/

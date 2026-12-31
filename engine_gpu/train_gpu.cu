@@ -675,7 +675,11 @@ int main(int argc, char** argv) {
     //                 basis 10000) MENGGANTIKAN embedding posisi terlatih: emb_posisi tetap di checkpoint tapi NOL & beku.
     //                 Penanda ikut checkpoint (engine/model.hpp PENANDA_ROPE); resume wajib flag yang SAMA (dicek). Tanpa
     //                 flag = embedding posisi terlatih, persis seperti sebelumnya.
-    bool NORMA_RMS = false, FFN_SWIGLU = false, POSISI_ROPE = false;
+    //   opt=muon    : (31 Des 2026, kandidat A5) Muon utk matriks blok (W_q/W_k/W_v/W_o/W_ff1/W_ff2; engine_gpu/gpu_muon.cuh),
+    //                 Adam utk sisanya; LR & wd SAMA (skala pembaruan Moonlight). Checkpoint tak berubah (arsitektur sama);
+    //                 berkas state ditandai versi 5 + kode optimizer -> resume wajib flag yang SAMA (dicek). Hanya resep adam*.
+    //                 Tanpa flag = Adam penuh, persis seperti sebelumnya (berkas state tetap versi 4).
+    bool NORMA_RMS = false, FFN_SWIGLU = false, POSISI_ROPE = false, OPT_MUON = false;
     for (int a = 22; a < argc; ++a) {
         const std::string f = argv[a];
         if (f == "init_fanin") INIT_FANIN = true;
@@ -687,11 +691,16 @@ int main(int argc, char** argv) {
         else if (f == "ffn=relu") FFN_SWIGLU = false;
         else if (f == "posisi=rope") POSISI_ROPE = true;
         else if (f == "posisi=emb") POSISI_ROPE = false;
-        else { std::cerr << "flag tak dikenal: " << f << " (init_fanin | clip=<x> | fraksi=<f> | norma=rms|ln | ffn=swiglu|relu | posisi=rope|emb)\n"; return 1; }
+        else if (f == "opt=muon") OPT_MUON = true;
+        else if (f == "opt=adam") OPT_MUON = false;
+        else { std::cerr << "flag tak dikenal: " << f << " (init_fanin | clip=<x> | fraksi=<f> | norma=rms|ln | ffn=swiglu|relu | posisi=rope|emb | opt=muon|adam)\n"; return 1; }
     }
+    if (OPT_MUON && resep.rfind("adam", 0) != 0) { std::cerr << "opt=muon hanya utk resep adam* (diberi " << resep << ")\n"; return 1; }
+    gk_muon = OPT_MUON;
     std::cout << "Init: " << (INIT_FANIN ? "BERSKALA FAN-IN" : "tetap +/-0,1 (bawaan)") << " | ambang clip " << g_ambang_clip
               << " | offset " << (OFFSET_ACAK ? "ACAK per epoch" : "tetap") << " | norma " << (NORMA_RMS ? "RMSNorm" : "LayerNorm")
-              << " | ffn " << (FFN_SWIGLU ? "SwiGLU" : "ReLU") << " | posisi " << (POSISI_ROPE ? "RoPE" : "embedding") << "\n";
+              << " | ffn " << (FFN_SWIGLU ? "SwiGLU" : "ReLU") << " | posisi " << (POSISI_ROPE ? "RoPE" : "embedding")
+              << " | optimizer " << (OPT_MUON ? "Muon (matriks blok) + Adam" : "Adam") << "\n";
     if (KEDALAMAN_AWAL < 1 || KEDALAMAN_AWAL > MAX_ROUND) {
         std::cerr << "kedalaman awal (argumen ke-20) harus antara 1 dan n_layer ("
                    << MAX_ROUND << "), diberi " << KEDALAMAN_AWAL << ".";
@@ -830,6 +839,9 @@ int main(int argc, char** argv) {
         // bobot BARU + state LAMA -> resume diam-diam mengulang <= 20.000 chunk dengan momen Adam lama.
         // Satu berkas atomik = bobot, optimizer, dan posisi data selalu dari titik yang sama.
         std::vector<double> bobot;     // kosong = state lama (v2/v3) -> bobot dari _terakhir.bin seperti dulu
+        // --- v5 (31 Des 2026, A5): kode optimizer di ekor (0 = Adam, 1 = Muon). Adam tetap menulis v4 (berkas identik
+        // dgn sebelumnya); exe lama menolak v5 sebagai "bukan state" -> run Muon tak bisa diam-diam dilanjutkan dgn Adam.
+        int optim = 0;
     };
     auto simpan_state_latih = [&](int ronde, int epoch, int gstep, int ltotal,
                                    int r_baik, int e_baik, double v_baik,
@@ -851,7 +863,7 @@ int main(int argc, char** argv) {
         std::ofstream f(PATH_TMP, std::ios::binary);
         if (!f) return;
         const char magic[8] = {'A','L','B','S','T','A','T','E'};
-        int versi = 4;
+        int versi = OPT_MUON ? 5 : 4;
         f.write(magic, 8);
         f.write(reinterpret_cast<const char*>(&versi), sizeof(versi));
         for (int v : {ronde, epoch, gstep, ltotal, r_baik, e_baik, siklus})
@@ -878,6 +890,7 @@ int main(int argc, char** argv) {
         long long n_bw = static_cast<long long>(bw.size());
         f.write(reinterpret_cast<const char*>(&n_bw), sizeof(n_bw));
         f.write(reinterpret_cast<const char*>(bw.data()), sizeof(double) * bw.size());
+        if (versi >= 5) { const int kode = OPT_MUON ? 1 : 0; f.write(reinterpret_cast<const char*>(&kode), sizeof(kode)); }
         f.flush();
         bool ok = static_cast<bool>(f);
         f.close();
@@ -891,7 +904,7 @@ int main(int argc, char** argv) {
         f.read(magic, 8);
         if (!f || std::string(magic, 8) != "ALBSTATE") return false;
         f.read(reinterpret_cast<char*>(&versi), sizeof(versi));
-        if (versi < 1 || versi > 4) return false;
+        if (versi < 1 || versi > 5) return false;
         if (versi == 1) {
             std::cout << "File state " << PATH_STATE << " format LAMA (v1, sebelum siklus). "
                        << "Ronde ini dimulai dari awal -- hapus file itu untuk membungkam pesan ini." << std::endl;
@@ -948,6 +961,10 @@ int main(int argc, char** argv) {
             // State ditulis atomik, jadi ekor terpotong berarti berkas rusak -- tolak, jangan lanjut dari bobot lain.
             if (!f || f.gcount() != static_cast<std::streamsize>(sizeof(double) * s.bobot.size())) return false;
         }
+        if (versi >= 5) {
+            f.read(reinterpret_cast<char*>(&s.optim), sizeof(int));
+            if (!f || s.optim < 0 || s.optim > 1) return false;
+        }
         return true;
     };
 
@@ -956,6 +973,11 @@ int main(int argc, char** argv) {
     int langkah_total = 0;
     StateLatih state_masuk;
     bool ada_state = muat_state_latih(state_masuk);
+    if (ada_state && state_masuk.optim != (OPT_MUON ? 1 : 0)) {   // A5: optimizer state != flag -> tolak, jangan campur
+        std::cerr << "File state " << PATH_STATE << " dari optimizer " << (state_masuk.optim ? "Muon (opt=muon)" : "Adam")
+                  << ", tapi flag meminta " << (OPT_MUON ? "Muon (opt=muon)" : "Adam (tanpa opt=muon)") << " -- gak cocok.\n";
+        return 1;
+    }
     // State v4 membawa bobotnya sendiri: pakai itu, bukan _terakhir.bin (yang bisa lebih baru dari state bila proses
     // mati di antara kedua penulisan). Jumlah tak cocok (state dari kedalaman/arsitektur lain) -> perilaku lama.
     if (ada_state && !state_masuk.bobot.empty()) {
@@ -1073,7 +1095,7 @@ int main(int argc, char** argv) {
                            << "Hapus file itu untuk memulai ronde dari awal.\n";
                 return 1;
             }
-            std::cout << "  state optimizer Adam dipulihkan ("
+            std::cout << "  state optimizer " << (OPT_MUON ? "Muon+Adam" : "Adam") << " dipulihkan ("
                        << (gpu_ukuran_state_optimizer(model_gpu) / (1024 * 1024)) << " MB)\n";
         } else {
             gpu_reset_optimizer_state(model_gpu);
