@@ -93,7 +93,7 @@ state optimizer masih double. Checkpoint 72 MB.
 | 3 | Kuantisasi per matriks berdasarkan sensitivitas; embedding token sering presisi tinggi, token langka 4-bit (tanpa training) | **selesai di CPU:** berkas 72 MB → 9 MB (INT8, tanpa kerugian) atau 5,8 MB (campuran, loss +0,005); inferensi CPU memegang bobot 8/4-bit di memori (RAM 41 → 17–22 MB, identik bit); versi GPU belum |
 | 4 | ~~Paket 4: ukuran ubin dan split-K matmul dipilih per bentuk dari tabel hasil sapuan (`sapu_mm.cu`)~~ **selesai, tidak dipasang** | langkah penuh tidak lebih cepat di GPU ini (terikat daya 80 W); alat tetap berguna untuk GPU lain |
 | 5 | Lintasan uji algoritma: run proksi 1 epoch (~40 menit), derau 3 seed, LR baseline dicek, waktu GPU setara | ✓ selesai 27 Des: ambang dikunci 0,010, LR 0,0012 di d356 dan d232 |
-| 6 | Kandidat algoritma, murah dulu: ~~dimensi ramah kernel (d_head 89 → 88)~~ seri, ~~RMSNorm~~ seri, ~~SwiGLU~~ kalah (tak stabil), ~~RoPE~~ kalah, optimizer Muon seri (waktu GPU setara), kernel dipercepat 1,49x → 1,245x, uji ulang A5b menunggu | loss lebih rendah pada waktu GPU yang sama; pemenang dikonfirmasi run penuh dan diulang di model lebih kecil |
+| 6 | Kandidat algoritma, murah dulu: ~~dimensi ramah kernel (d_head 89 → 88)~~ seri, ~~RMSNorm~~ seri, ~~SwiGLU~~ kalah (tak stabil), ~~RoPE~~ kalah, optimizer Muon: seri di kernel lama, **menang** di kernel baru (A5b −0,018, waktu GPU setara); cek skala d232 + run penuh menunggu | loss lebih rendah pada waktu GPU yang sama; pemenang dikonfirmasi run penuh dan diulang di model lebih kecil |
 | 7 | Tensor core BF16 sesudah arsitektur final, lalu tabel matmul disapu ulang | prototipe −26% per langkah; butuh run validasi |
 | 8 | Nanti, saat model besar: Adam 8-bit, gradient checkpointing; kuantisasi versi GPU | memori 2–4× lagi |
 
@@ -183,7 +183,15 @@ Muon kini 1,245x Adam, dari 1,49x (diukur bergantian dalam satu sesi dengan exe 
 
 Ketelitian tetap: galat lawan rujukan CPU double 1,33e-3 (dulu 1,55e-3), dan uji kecil jatuh di pita yang sama. Langkah
 training kita terikat daya 80 W, jadi yang menolong adalah mengurangi kerja dan lalu lintas memori; menjalankan dua
-kelompok matriks bersamaan malah lebih lambat. Uji ulang A5b di waktu GPU setara (fraksi 0,803) disiapkan.
+kelompok matriks bersamaan malah lebih lambat.
+
+Hasil A5b (1 Jan 2027): Muon menang pada waktu GPU setara. Dengan kernel baru, Muon mendapat 80,3% data epoch (fraksi
+1/1,245) dan mencapai val 2,7550 dan 2,7563 lawan Adam 2,7723 dan 2,7747. Selisihnya −0,017 dan −0,018 (rata-rata
+−0,018, melewati ambang 0,010, kedua seed membaik). Training stabil (gradien p99 62, dipangkas 0,03%). Waktu epoch nyata
+menunjukkan langkah Muon ~1,19-1,23x Adam, jadi fraksi 0,803 tidak memberi Muon keuntungan waktu. Algoritmanya sama
+dengan A5 yang seri; yang berubah hanya biaya Newton-Schulz. Sesuai pra-registrasi, Muon belum masuk produksi sebelum
+cek skala di d232 dan run penuh. Di d232 langkah Muon hanya 1,174x Adam, jadi cek skalanya memberi Muon 85,2% data
+epoch.
 
 Kemajuan langkah 2: kernel matmul baru sudah lolos uji ketepatan (galat ≤ 1,6e-6) dan memangkas waktu per langkah
 53 → 44 ms (1,21×). Profil sesudahnya: kepala keluaran 31% waktu, matmul blok ~57%, atensi ~10%, Adam ~12%.
