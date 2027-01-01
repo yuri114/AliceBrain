@@ -29,8 +29,9 @@ if [ "$PRESISI" = "f32" ]; then SAKELAR="-DGK_MM_F32 -DGK_KEPALA_F32"; HASH="$HA
 elif [ "$PRESISI" = "p1" ]; then SAKELAR="-DGK_MM_F32 -DGK_KEPALA_F32 -DGK_SIMPAN_F32 -DGK_MM_V2"; HASH="$HASH-p1"
 elif [ "$PRESISI" = "p2" ]; then SAKELAR="-DGK_MM_F32 -DGK_KEPALA_F32 -DGK_SIMPAN_F32 -DGK_MM_V2 -DGK_LN_V2 -DGK_ATN_V2 -DGK_ARENA -DGK_FFN_V2 -DGK_LOGIT_TEMPAT -DGK_MM_V3 -DGK_CABANG -DGK_PARSIAL_F32"; HASH="$HASH-p2"   # 25 Des malam: + PARSIAL_F32 (identik bit, -1,1 ms -26 MiB; keputusan user)
 elif [ "$PRESISI" = "p3" ]; then SAKELAR="-DGK_MM_F32 -DGK_KEPALA_F32 -DGK_SIMPAN_F32 -DGK_MM_V2 -DGK_LN_V2 -DGK_ATN_V2 -DGK_ARENA -DGK_FFN_V2 -DGK_LOGIT_TEMPAT -DGK_MM_V3 -DGK_CABANG -DGK_PARSIAL_F32 -DGK_LN_F32"; HASH="$HASH-p3"   # PRODUKSI 26 Des: LN float, lolos validasi penuh (SETARA)
+elif [ "$PRESISI" = "p3bf16" ]; then SAKELAR="-DGK_MM_F32 -DGK_KEPALA_F32 -DGK_SIMPAN_F32 -DGK_MM_V2 -DGK_LN_V2 -DGK_ATN_V2 -DGK_ARENA -DGK_FFN_V2 -DGK_LOGIT_TEMPAT -DGK_MM_V3 -DGK_CABANG -DGK_PARSIAL_F32 -DGK_LN_F32 -DGK_MM_BF16 -arch=sm_86"; HASH="$HASH-p3bf16"   # A6 (1 Jan 2027, UJI, ubah numerik): p3 + matmul k1 tensor core bf16; butuh GPU Ampere+ (sm_80+)
 elif [ "$PRESISI" = "df64" ]; then SAKELAR=""
-else echo "PRESISI harus f32, p1, p2, p3 atau df64"; exit 1; fi
+else echo "PRESISI harus f32, p1, p2, p3, p3bf16 atau df64"; exit 1; fi
 # 26 Des 2026 (paket 4, opsional): TABEL=1 -> konfig/S matmul per bentuk dari engine_gpu/gpu_mm_tabel.cuh (hasil sapu_mm.exe;
 #   hanya berlaku di GPU tempat tabel diukur). ALAT=1 -> ikut bangun alat ukur: sapu_mm, bench_langkah, uji_presisi, uji_muon (GPU) dan
 #   latih_vocab (CPU). Lihat PANDUAN.md.

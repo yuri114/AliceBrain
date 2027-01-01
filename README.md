@@ -93,7 +93,7 @@ state optimizer masih double. Checkpoint 72 MB.
 | 3 | Kuantisasi per matriks berdasarkan sensitivitas; embedding token sering presisi tinggi, token langka 4-bit (tanpa training) | **selesai di CPU:** berkas 72 MB → 9 MB (INT8, tanpa kerugian) atau 5,8 MB (campuran, loss +0,005); inferensi CPU memegang bobot 8/4-bit di memori (RAM 41 → 17–22 MB, identik bit); versi GPU belum |
 | 4 | ~~Paket 4: ukuran ubin dan split-K matmul dipilih per bentuk dari tabel hasil sapuan (`sapu_mm.cu`)~~ **selesai, tidak dipasang** | langkah penuh tidak lebih cepat di GPU ini (terikat daya 80 W); alat tetap berguna untuk GPU lain |
 | 5 | Lintasan uji algoritma: run proksi 1 epoch (~40 menit), derau 3 seed, LR baseline dicek, waktu GPU setara | ✓ selesai 27 Des: ambang dikunci 0,010, LR 0,0012 di d356 dan d232 |
-| 6 | Kandidat algoritma, murah dulu: ~~dimensi ramah kernel (d_head 89 → 88)~~ seri, ~~RMSNorm~~ seri, ~~SwiGLU~~ kalah (tak stabil), ~~RoPE~~ kalah, optimizer Muon: seri di kernel lama, **menang** di kernel baru di d356 (A5b −0,018, waktu GPU setara), tapi cek skala d232 seri (−0,008) → belum dipasang | loss lebih rendah pada waktu GPU yang sama; pemenang dikonfirmasi run penuh dan diulang di model lebih kecil |
+| 6 | Kandidat algoritma, murah dulu: ~~dimensi ramah kernel (d_head 89 → 88)~~ seri, ~~RMSNorm~~ seri, ~~SwiGLU~~ kalah (tak stabil), ~~RoPE~~ kalah, optimizer Muon: seri di kernel lama, **menang** di kernel baru di d356 (A5b −0,018, waktu GPU setara), tapi cek skala d232 seri (−0,008) → ditutup, tidak dipasang | loss lebih rendah pada waktu GPU yang sama; pemenang dikonfirmasi run penuh dan diulang di model lebih kecil |
 | 7 | Tensor core BF16 sesudah arsitektur final, lalu tabel matmul disapu ulang | prototipe −26% per langkah; butuh run validasi |
 | 8 | Nanti, saat model besar: Adam 8-bit, gradient checkpointing; kuantisasi versi GPU | memori 2–4× lagi |
 
@@ -195,7 +195,8 @@ epoch.
 
 Cek skala d232 (1 Jan 2027): seri. Muon 2,8645 dan 2,8705 lawan Adam 2,8751 dan 2,8754 (−0,011 dan −0,005, rata-rata
 −0,008, di bawah ambang 0,010). Kedua seed tetap membaik, jadi arahnya sama dengan d356, tapi untungnya kira-kira separuh.
-Karena konfirmasi skala tidak tercapai, produksi tetap Adam; Muon tetap tersedia lewat `opt=muon`.
+Karena konfirmasi skala tidak tercapai, produksi tetap Adam; Muon tetap tersedia lewat `opt=muon`. A5 ditutup. Karena
+untungnya membesar dari d232 ke d356, Muon layak diuji lagi kalau model diperbesar.
 
 Kemajuan langkah 2: kernel matmul baru sudah lolos uji ketepatan (galat ≤ 1,6e-6) dan memangkas waktu per langkah
 53 → 44 ms (1,21×). Profil sesudahnya: kepala keluaran 31% waktu, matmul blok ~57%, atensi ~10%, Adam ~12%.
@@ -279,7 +280,7 @@ Build produksi memakai paket optimasi 3 (`PRESISI=p3`, bawaan sejak 26 Des; cap 
 `-DGK_MM_F32 -DGK_KEPALA_F32 -DGK_SIMPAN_F32 -DGK_MM_V2`, delapan sakelar paket 2 yang tidak mengubah numerik (termasuk `-DGK_PARSIAL_F32`),
 ditambah `-DGK_LN_F32` (statistik LayerNorm float, lolos run validasi penuh). Paket 2 masih bisa dibangun dengan `PRESISI=p2` dan paket 1
 dengan `PRESISI=p1`; cap versinya berakhiran `-p2` atau `-p1`. Engine sebelumnya masih bisa dibangun dengan `PRESISI=f32` atau
-`PRESISI=df64 bash build_gpu.sh`. Model terkuantisasi ditulis dengan `python kuantisasi_simpan.py tulis <ckpt> <keluar.alq>
+`PRESISI=df64 bash build_gpu.sh`. Eksperimen A6 (matmul tensor core BF16, butuh GPU Ampere ke atas) dibangun dengan `PRESISI=p3bf16`. Model terkuantisasi ditulis dengan `python kuantisasi_simpan.py tulis <ckpt> <keluar.alq>
 i8sc|campuran` dan dijalankan di CPU dengan bobot tetap terkuantisasi lewat `generate_ringan.exe <prompt> <token> <berkas.alq>
 <vocab> <suhu> <top_p> <seed> q`. `generate_konteks` dibangun dari sumber yang sama (`generate_ringan.cpp` + argumen ke-9
 `[konteks]`), jadi mode `q` juga tersedia di sana.

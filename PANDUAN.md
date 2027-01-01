@@ -62,7 +62,7 @@ Opsi build (variabel lingkungan, Linux):
 
 | Opsi | Arti |
 |---|---|
-| `PRESISI=p3` | **bawaan**, paket optimasi produksi. Pilihan lain: `p2`, `p1`, `f32`, `df64` (engine lama, paling lambat, acuan numerik). |
+| `PRESISI=p3` | **bawaan**, paket optimasi produksi. Pilihan lain: `p2`, `p1`, `f32`, `df64` (engine lama, paling lambat, acuan numerik), dan `p3bf16` (eksperimen A6: matmul besar lewat tensor core BF16, mengubah numerik, hanya GPU RTX 30xx ke atas). |
 | `TABEL=1` | memakai tabel matmul hasil `sapu_mm.exe` (lihat langkah 10). Cap versi diberi akhiran `-tabel`. |
 | `ALAT=1` | ikut membangun alat ukur: `sapu_mm.exe`, `bench_langkah.exe`, `uji_presisi.exe`, `latih_vocab.exe`. |
 
