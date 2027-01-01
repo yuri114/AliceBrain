@@ -13,6 +13,8 @@
 #   a4           A4 RoPE: d356 posisi=rope (emb_posisi nol & beku) lawan baseline A0 (r = 1,007), seed 1337/1338; exe build_uji/lu4
 #   a5           A5 Muon: d356 opt=muon di fraksi 0,683 (r = 1,465 -> waktu GPU setara) lawan baseline A0, seed 1337/1338; lalu
 #                1 run INFO token-setara (opt=muon penuh, s1337, bukan putusan); exe build_uji/lu5
+#   a5b          A5b Muon dgn kernel NS teroptimasi (1 Jan 2027, algoritma sama): fraksi 0,803 (r = 1,245) lawan baseline A0,
+#                seed 1337/1338; exe build_uji/lu5b
 #
 # PAKAI (sesudah commit, supaya cap versi bersih):  bash build_gpu.sh build_uji/lu && bash jalankan_lintasan_uji.sh a0_d356
 # JEDA: Ctrl+C atau pkill -f "checkpoints/lu_" (aman kapan pun)     LANJUT: jalankan perintah tahap yang sama lagi
@@ -30,7 +32,7 @@ X=build_uji/lu
 # A4 butuh exe yang mengenal flag posisi=rope (30 Des 2026); jalur embedding-posisinya identik bit dgn produksi (cek yang sama).
 # A5 butuh exe yang mengenal flag opt=muon (31 Des 2026); jalur maju identik bit dgn produksi (cek yang sama), jalur Adam
 # setara (kernel & potongan sama; uji_muon: parameter non-blok identik bit).
-case "$TAHAP" in a2) X=build_uji/lu2 ;; a3) X=build_uji/lu3 ;; a4) X=build_uji/lu4 ;; a5) X=build_uji/lu5 ;; esac
+case "$TAHAP" in a2) X=build_uji/lu2 ;; a3) X=build_uji/lu3 ;; a4) X=build_uji/lu4 ;; a5) X=build_uji/lu5 ;; a5b) X=build_uji/lu5b ;; esac
 [ -x $X/train_gpu_cepat.exe ] || { echo "$X/train_gpu_cepat.exe belum ada -> bash build_gpu.sh $X"; exit 1; }
 jaga() { systemd-inhibit --what=sleep:idle --who=AliceBrain --why="lintasan uji algoritma" "$@"; }
 
@@ -100,6 +102,13 @@ case "$TAHAP" in
         # INFO (bukan putusan): Muon token-setara (epoch penuh, waktu GPU 1,465x) -> seberapa besar untung per token.
         run d356_a5muonpenuh_s1337 1337 356 1424 0.0012 opt=muon
         ;;
-    *) echo "pakai: bash jalankan_lintasan_uji.sh a0_d356 | a0_d232_lr | a0_d232 <lr> | a1 | a2 | a3 | a4 | a5"; exit 1 ;;
+    a5b)
+        # A5b (1 Jan 2027): Muon SAMA (uji_muon galat 1,33e-3 lawan CPU double; uji kecil di pita run 31 Des), kernel NS
+        # teroptimasi. r diukur 6 putaran bergantian x 600 langkah SESI SAMA dgn exe lama: lama 1,493 (31 Des: 1,465),
+        # baru 1,245 -> waktu GPU setara: KANDIDAT di fraksi 1/1,245 = 0,803. Baseline A0 penuh s1337/1338, AMBANG 0,010.
+        run d356_a5bmuon_s1337 1337 356 1424 0.0012 opt=muon fraksi=0.803
+        run d356_a5bmuon_s1338 1338 356 1424 0.0012 opt=muon fraksi=0.803
+        ;;
+    *) echo "pakai: bash jalankan_lintasan_uji.sh a0_d356 | a0_d232_lr | a0_d232 <lr> | a1 | a2 | a3 | a4 | a5 | a5b"; exit 1 ;;
 esac
 echo "TAHAP $TAHAP SELESAI -> python ringkas_lintasan_uji.py"

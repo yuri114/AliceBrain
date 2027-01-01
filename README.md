@@ -93,7 +93,7 @@ state optimizer masih double. Checkpoint 72 MB.
 | 3 | Kuantisasi per matriks berdasarkan sensitivitas; embedding token sering presisi tinggi, token langka 4-bit (tanpa training) | **selesai di CPU:** berkas 72 MB → 9 MB (INT8, tanpa kerugian) atau 5,8 MB (campuran, loss +0,005); inferensi CPU memegang bobot 8/4-bit di memori (RAM 41 → 17–22 MB, identik bit); versi GPU belum |
 | 4 | ~~Paket 4: ukuran ubin dan split-K matmul dipilih per bentuk dari tabel hasil sapuan (`sapu_mm.cu`)~~ **selesai, tidak dipasang** | langkah penuh tidak lebih cepat di GPU ini (terikat daya 80 W); alat tetap berguna untuk GPU lain |
 | 5 | Lintasan uji algoritma: run proksi 1 epoch (~40 menit), derau 3 seed, LR baseline dicek, waktu GPU setara | ✓ selesai 27 Des: ambang dikunci 0,010, LR 0,0012 di d356 dan d232 |
-| 6 | Kandidat algoritma, murah dulu: ~~dimensi ramah kernel (d_head 89 → 88)~~ seri, ~~RMSNorm~~ seri, ~~SwiGLU~~ kalah (tak stabil), ~~RoPE~~ kalah, ~~optimizer Muon~~ seri (waktu GPU setara) | loss lebih rendah pada waktu GPU yang sama; pemenang dikonfirmasi run penuh dan diulang di model lebih kecil |
+| 6 | Kandidat algoritma, murah dulu: ~~dimensi ramah kernel (d_head 89 → 88)~~ seri, ~~RMSNorm~~ seri, ~~SwiGLU~~ kalah (tak stabil), ~~RoPE~~ kalah, optimizer Muon seri (waktu GPU setara), kernel dipercepat 1,49x → 1,245x, uji ulang A5b menunggu | loss lebih rendah pada waktu GPU yang sama; pemenang dikonfirmasi run penuh dan diulang di model lebih kecil |
 | 7 | Tensor core BF16 sesudah arsitektur final, lalu tabel matmul disapu ulang | prototipe −26% per langkah; butuh run validasi |
 | 8 | Nanti, saat model besar: Adam 8-bit, gradient checkpointing; kuantisasi versi GPU | memori 2–4× lagi |
 
@@ -173,6 +173,17 @@ mahal. Kodenya tetap ada di balik flag `opt=muon`, tapi produksi tetap Adam. Sat
 (di luar putusan, satu seed) menunjukkan Muon jauh lebih untung per token: val 2,7295 lawan 2,7723 (−0,043, sekitar sepuluh
 kali simpangan antar-seed). Jadi yang kalah bukan algoritmanya, tapi biaya Newton-Schulz di batch kecil kita. Taksiran
 kasar dari dua titik: Muon menang dengan margin bila langkahnya ≤ ~1,23x Adam (kini 1,47x).
+
+Optimasi kernel Muon (1 Jan 2027, algoritma sama). Biaya optimizer Muon per langkah turun dari 10,8 ke ~5,5 ms. Langkah
+Muon kini 1,245x Adam, dari 1,49x (diukur bergantian dalam satu sesi dengan exe lama). Yang paling berpengaruh:
+- normalisasi tadinya membagi dalam double per elemen (2,0 ms), padahal FP64 di GPU ini sangat lambat;
+- matmul Newton-Schulz kini kernel sendiri yang menyimpan operandnya FP16 dan menyelesaikan penjumlahan di epilognya;
+- matriks hasil kali yang simetris cukup dihitung separuh;
+- W_ff2 yang ditranspos disalin per ubin sehingga baca/tulisnya menyatu.
+
+Ketelitian tetap: galat lawan rujukan CPU double 1,33e-3 (dulu 1,55e-3), dan uji kecil jatuh di pita yang sama. Langkah
+training kita terikat daya 80 W, jadi yang menolong adalah mengurangi kerja dan lalu lintas memori; menjalankan dua
+kelompok matriks bersamaan malah lebih lambat. Uji ulang A5b di waktu GPU setara (fraksi 0,803) disiapkan.
 
 Kemajuan langkah 2: kernel matmul baru sudah lolos uji ketepatan (galat ≤ 1,6e-6) dan memangkas waktu per langkah
 53 → 44 ms (1,21×). Profil sesudahnya: kepala keluaran 31% waktu, matmul blok ~57%, atensi ~10%, Adam ~12%.

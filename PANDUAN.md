@@ -146,7 +146,7 @@ pembaruannya diambil dari momentum yang diortogonalkan (5 iterasi Newton-Schulz,
 dan bias tetap memakai Adam. LR dan weight decay yang sama dengan Adam bisa dipakai langsung. Arsitekturnya tidak berubah,
 jadi checkpoint hasilnya bisa dibaca semua alat seperti biasa. Yang berbeda hanya berkas state training: ia menyimpan jenis
 optimizer, dan melanjutkan training wajib memakai flag yang sama. Exe lama tidak mengenali berkas state Muon dan akan
-mengulang ronde dari awal. Muon hanya ada di build p2/p3 (bawaan), dan satu langkahnya ~1,5x lebih lama dari Adam di L4 d356.
+mengulang ronde dari awal. Muon hanya ada di build p2/p3 (bawaan), dan satu langkahnya ~1,25x lebih lama dari Adam di L4 d356 (kernel 1 Jan 2027; dulu ~1,5x).
 
 Jumlah head selalu 4, jadi d_model harus habis dibagi 4.
 
